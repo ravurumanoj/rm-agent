@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -70,9 +71,11 @@ class ReActRunner:
                 ReActStep(iteration=iteration, thought=thought, tool_names=[str(c.get("name") or "") for c in calls])
             )
             messages.append(ai)
+            tools_started = time.perf_counter()
             executed = await execute_tool_calls(
                 calls, self._tool_map, iteration=iteration, seen_signatures=seen, config=self._config
             )
+            outcome.tool_latency_ms += int((time.perf_counter() - tools_started) * 1000)
             if self._config.reduce_observations is not None:
                 # Large results are consolidated before they enter the conversation and fill the context window.
                 conversation_chars = sum(len(extract_text(message.content)) for message in messages)

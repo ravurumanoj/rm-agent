@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 class ChatRequest(BaseModel):
@@ -86,27 +86,47 @@ class WebhookAssistantMessage(BaseModel):
     createdAt: str | None = None
 
 
+class WebhookAssistant(BaseModel):
+    name: str = ""
+
+
+class WebhookUserMetadata(BaseModel):
+    """Who sent the message, as Unique reports it. Every field is optional; blank when Unique omits it."""
+
+    model_config = {"extra": "allow"}
+
+    userName: str = ""
+    firstName: str = ""
+    lastName: str = ""
+    displayName: str = ""
+    email: str = ""
+    timeZone: str = ""
+
+
 class WebhookPayload(BaseModel):
     model_config = {"extra": "allow"}
 
     name: str = ""
+    moduleId: str = ""
     description: str = ""
     chatId: str = ""
     assistantId: str = ""
-    text: str = ""
     userMessage: WebhookUserMessage = Field(default_factory=WebhookUserMessage)
     assistantMessage: WebhookAssistantMessage = Field(default_factory=WebhookAssistantMessage)
+    assistant: WebhookAssistant = Field(default_factory=WebhookAssistant)
+    userMetadata: WebhookUserMetadata = Field(default_factory=WebhookUserMetadata)
     configuration: dict = Field(default_factory=dict)
     # Model the user picked for this turn: a model name, or a model-info object with "name" (unique_toolkit ChatEventPayload).
     modelChoice: Any = None
+    # MCP servers and tools Unique resolved for the space on this turn (empty: none resolved), kept as Unique sends
+    # them: [{id, name, systemPrompt, tools: [{name: "<server>_<tool>", description, inputSchema, ...}]}].
+    # app/tools/mcp/catalog.py reads them; anything malformed there is skipped, so it can never reject the event.
+    mcpServers: list[dict[str, Any]] = Field(default_factory=list)
 
-    @model_validator(mode="before")
+    @field_validator("mcpServers", mode="before")
     @classmethod
-    def _accept_lowercase_chat_id(cls, data: Any) -> Any:
-        # The external-module docs spell the key "chatid"; the user-message event uses "chatId".
-        if isinstance(data, dict) and not data.get("chatId") and data.get("chatid"):
-            return {**data, "chatId": data["chatid"]}
-        return data
+    def _servers(cls, value: Any) -> Any:
+        return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
 class WebhookEvent(BaseModel):

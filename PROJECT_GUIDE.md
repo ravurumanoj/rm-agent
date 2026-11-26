@@ -354,8 +354,9 @@ visible in the trace: a failed model's LLM span says why it failed and which mod
 | `UNIQUE_APP_ID`, `UNIQUE_APP_KEY` | | App credentials (SDK, Event Socket) |
 | `UNIQUE_COMPANY_ID`, `UNIQUE_USER_ID` | | Identity used when a request carries none (API calls, LLM calls). Webhook turns use the event's own user and company. |
 | `UNIQUE_STEPS_ENABLED` | `true` | Show per-step progress (orchestrator, agents, …) in the Unique chat while a turn runs |
-| `UNIQUE_STREAM_REPLY` | `false` | Push the reply to the chat in chunks before the final save (typing effect) |
+| `UNIQUE_STREAM_REPLY` | `true` | Push the reply to the chat in chunks before the final save (typing effect); used for answers Unique did not stream itself |
 | `UNIQUE_STREAM_CHUNK_WORDS` | `40` | Words per chunk when `UNIQUE_STREAM_REPLY=true` |
+| `UNIQUE_NATIVE_STREAMING` | `true` | Real streaming: Unique streams the final answer live (`Integrated.chat_stream_completion`) when the answer's model is served by Unique, and renders its `[sourceN]` citations from the `searchContext` we send. LLMaaS / fallback models and failed streams keep the replay and our own citation rendering |
 
 ### 5.4 Webhook security
 
@@ -378,21 +379,37 @@ visible in the trace: a failed model's LLM span says why it failed and which mod
 
 ### 5.6 Conversation history
 
+Every history line carries when it was sent, as `[2026-11-14 09:12 UTC, 2 days ago] User: ...` (the Unique
+`createdAt` of the message; the in-process fallback history stamps the turn itself). The summary of the older turns
+keeps those dates, and the orchestrator prompts say how to weigh them: the newest match wins for a reference such as
+"that account", and figures quoted days ago are re-fetched rather than reused.
+
 | Setting | Default | Purpose |
 |---|---|---|
 | `UNIQUE_HISTORY_ENABLED` | `true` | Webhook turns: read earlier messages of the Unique chat as context |
 | `HISTORY_RAW_TURNS` | `3` | Most recent turns passed verbatim |
-| `HISTORY_SUMMARY_MAX_TURNS` | `20` | Older turns (up to this many) summarised by the LLM |
-| `HISTORY_SUMMARY_TIMEOUT_SECONDS` | `30.0` | If the summary takes longer, the turn continues without it |
+| `HISTORY_SUMMARY_MAX_TURNS` | `20` | No longer used (the summary is rolling, see below) |
+| `HISTORY_SUMMARY_TIMEOUT_SECONDS` | `30.0` | If the summary takes longer, the turn continues without updating it |
+| `HISTORY_SUMMARY_MAX_WORDS` | `300` | Length the rolling summary is kept under (no minimum; e.g. `200`) |
+| `HISTORY_FETCH_TIMEOUT_SECONDS` | `20.0` | Limit for each of: reading Unique, reading and writing the stored summary |
+| `POSTGRES_ENABLED` | `false` | Needed for the stored summary; without it only the latest turns are passed |
+
+**Rolling summary.** With `n = HISTORY_RAW_TURNS`, the Unique turns and the stored summary (table
+`chat_history_summary`: chat, assistant, user id/name, `correlation_id` of the turn that last wrote it, `summarized_turns`, `summary`, `updated_at`) are read in
+parallel. The summary should cover `((turns - 1) // n) * n` turns, so 1..n turns stay verbatim: 10 turns -> 9
+summarised + 1 verbatim; 6 -> 3 + 3. When it covers fewer (every n turns, or after a failed update), one LLM call
+folds the missing turns into the previous summary and the row is overwritten, so a failed update is caught up on the
+next turn. If Unique, Postgres or the LLM fails, a warning is logged, `step.load_history` is marked failed and the turn
+continues with what is left (stale summary + the turns it misses, or no history so the in-process one is used).
 | `GRAPH_CHECKPOINTER_ENABLED` | `true` | In-process short-term memory per session (history and a pending clarification question). Used by `/agent/chat`, and by webhook turns when the Unique history is unavailable. |
 
 ### 5.7 Agent behaviour
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `MAX_AGENT_ITERATIONS` | `5` | Reason → tool call → observe rounds per agent |
-| `AGENT_MAX_REPLAN_LOOPS` | `2` | How often the sufficiency check may send the turn back to the orchestrator to fetch more |
-| `AGENT_TOOL_TIMEOUT_SECONDS` | `300.0` | Time limit for one tool call |
+| `MAX_AGENT_ITERATIONS` | `3` | Reason → tool call → observe rounds per agent. An agent still holding tool calls when the last round is used up gets one extra LLM call to write its summary, so N rounds means up to N+1 LLM calls |
+| `AGENT_MAX_REPLAN_LOOPS` | `1` | How often the sufficiency check may send the turn back to the orchestrator to fetch more. Each round is checked, so N re-plans means the check runs up to N+1 times in a turn |
+| `AGENT_TOOL_TIMEOUT_SECONDS` | `90.0` | Time limit for one tool call |
 | `AGENT_MAX_PARALLEL_TOOL_CALLS` | `8` | Tool calls an agent runs at once |
 | `AGENT_EVIDENCE_MAX_CHARS_PER_SOURCE` | `400000` | Characters of one tool result kept as evidence |
 | `AGENT_STRUCTURED_OUTPUT_ATTEMPTS` | `2` | Tries to get valid JSON from the LLM (the validation error is sent back each time) |
@@ -405,7 +422,6 @@ visible in the trace: a failed model's LLM span says why it failed and which mod
 | `ADMIN_CLM_CHAT_ID` | | CLM chat reused when `ADMIN_CLM_REUSE_CHAT` is true |
 | `ADMIN_CLM_REUSE_CHAT` | `false` | `false`: a new CLM chat per admin query, so earlier questions never shape the answer |
 | `ADMIN_CLM_STOP_CONDITION` | `completedAt` | CLM message field awaited; `completedAt` waits until its references are attached |
-| `ADMIN_AGENT_TIMEOUT_SECONDS` | `600.0` | Time limit for one CLM answer |
 | `ADMIN_AGENT_MAX_RETRIES` | `1` | Retries of a failed CLM call |
 
 ### 5.9 Tool retries and circuit breaker
@@ -414,7 +430,7 @@ visible in the trace: a failed model's LLM span says why it failed and which mod
 |---|---|---|
 | `TOOL_MAX_RETRIES` | `2` | Retries of a tool call on temporary errors |
 | `TOOL_RETRY_BASE_DELAY`, `TOOL_RETRY_MAX_DELAY` | `1.0`, `8.0` | First and maximum retry wait (seconds); also used by the admin agent |
-| `TOOL_RETRY_ON_TIMEOUT` | `false` | Also retry timed-out calls (off: with a 300 s timeout a retry could hold the turn for minutes) |
+| `TOOL_RETRY_ON_TIMEOUT` | `false` | Also retry timed-out calls (off: with a 90 s timeout a retry could hold the turn for minutes) |
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | After this many failures in a row, a tool server / CLM space is skipped … |
 | `CIRCUIT_BREAKER_COOLDOWN_SECONDS` | `60.0` | … for this long, so a broken dependency fails fast instead of slowing every turn |
 
@@ -452,9 +468,12 @@ from each chunk in parallel, and the results are merged.
 | `DB_STARTUP_REQUIRED` | `false` | `true`: refuse to start if the database is unreachable; `false`: start degraded |
 | `DB_CONNECT_TIMEOUT_SECONDS` | `3` | Connect timeout |
 | `DB_ECHO` | `false` | Log every SQL statement |
-| `AUDIT_ENABLED` | `true` | Write the per-query audit record |
+| `AUDIT_ENABLED` | `true` | Write the `query_audit` row for each turn; `false` keeps only the `audit` log stream |
 
 The app initialises the database at startup; `python scripts/init_db.py` does the same without starting the server.
+If `POSTGRES_DATABASE` does not exist on the server, it is created — `POSTGRES_USER` needs the `CREATEDB` privilege
+and access to the `postgres` maintenance database, otherwise the database has to be created by hand. Tables are then
+created if missing. Existing tables are left untouched: a column added to a model later must be applied with SQL.
 
 ### 5.13 Logging
 
@@ -477,7 +496,8 @@ The app initialises the database at startup; `python scripts/init_db.py` does th
 | `PHOENIX_DEPLOYED_OTLP_ENDPOINT` | | Deployed / enterprise collector |
 | `PHOENIX_SPACE_ID`, `PHOENIX_API_KEY` | | Deployed mode authentication (sent as `space_id` and `api_key` headers) |
 | `PHOENIX_PROJECT_NAME` | `rm-agent` | Project name in Phoenix / Arize |
-| `PHOENIX_CAPTURE_MESSAGE_CONTENT` | `true` | Attach content to spans: prompts and replies on LLM spans, input and output on the query, node, agent and tool spans. `false`: metadata, token counts and error messages only. `.env.example` sets `false`; set `true` to see the values in Arize. |
+| `PHOENIX_CAPTURE_MESSAGE_CONTENT` | `full` | How much content spans carry: `full` = prompts and replies on LLM spans, input and output on the query, node, agent and tool spans; `short` = the same, every text trimmed to `PHOENIX_CONTENT_EDGE_CHARS` at each end; `partial` = the query span's own input and output only, nothing from the nodes, agents, tools and LLM calls inside it; `off` = no content at all. Metadata, token counts, statuses and error messages are sent in every mode. `true` / `false` still read as `full` / `off`. |
+| `PHOENIX_CONTENT_EDGE_CHARS` | `200` | Characters kept at each end of every text in `short` mode |
 | `PHOENIX_LLM_PROVIDER` | | `llm.provider` on LLM spans; must equal the provider in your Arize cost config. Empty = the `LLM_PROVIDER` name. |
 | `PHOENIX_LANGCHAIN_AUTO_INSTRUMENT` | `false` | LangChain auto-instrumentation; duplicates the app's own spans (LangGraph's run spans appear next to the `node.*` spans), so keep off |
 | `PHOENIX_TIKTOKEN_ESTIMATE` | `false` | Estimate missing token counts with tiktoken instead of ~4 characters per token (needs the vocabulary cached or downloadable) |
@@ -490,13 +510,16 @@ http://127.0.0.1:6006.
 ### 5.15 Reserved settings (no effect yet)
 
 These are accepted, so existing env files keep working, but no code reads them yet:
-`API_V1_STR`, `DEFAULT_AGENT_TIMEOUT`, `MCP_ENABLED` (only triggers a startup warning when `MCP_SERVER_URL` is empty),
+`API_V1_STR`, `MCP_ENABLED` (only triggers a startup warning when `MCP_SERVER_URL` is empty),
 `MCP_SERVER_URL`, `MCP_CRM_SERVER_URL`, `MCP_TRANSPORT`, `MCP_TIMEOUT`, `MCP_MAX_TOOL_ITERATIONS`,
-`ENTITLEMENTS_ENABLED`, `GUARDRAILS_ENABLED`, `PII_MASKING_ENABLED`, `LTM_ENABLED`, `QDRANT_*`, `EPISODIC_*`,
-`MEMORY_STORAGE_PATH`, `LONG_TERM_MEMORY_PATH`, `MEMORY_DATABASE_URL_OVERRIDE`.
+`ENTITLEMENTS_ENABLED`, `GUARDRAILS_ENABLED`, `PII_MASKING_ENABLED`, `LTM_ENABLED`, `QDRANT_*`, `EPISODIC_*`.
+(The MCP integration does not use these; it is configured with
+`MCP_PORTFOLIO_SERVER_IDS` and `MCP_CLIENT_INTERACTION_SERVER_IDS`, see Integrations.)
 
-`.env.example` also lists `PHOENIX_SPACE_ID_HEADER`, `PHOENIX_API_KEY_HEADER`, `UNIQUE_AUTH_COMPANY_ID` and
-`UNIQUE_AUTH_USER_ID`; they are ignored.
+Settings removed from `.env.example` but still accepted (ignored) so old env files keep working:
+`PHOENIX_SPACE_ID_HEADER`, `PHOENIX_API_KEY_HEADER`, `UNIQUE_AUTH_COMPANY_ID`, `UNIQUE_AUTH_USER_ID`,
+`ADMIN_AGENT_TIMEOUT_SECONDS`, `DEFAULT_AGENT_TIMEOUT`, `MEMORY_STORAGE_PATH`, `LONG_TERM_MEMORY_PATH`,
+`MEMORY_DATABASE_URL_OVERRIDE`.
 
 ---
 
@@ -577,6 +600,25 @@ the LLM. Output is validated by Pydantic schemas; an invalid answer is sent back
 answer. The only deterministic controls are safety limits: replan cap, ReAct iteration cap, tool timeouts, and removal
 of citation markers the model invented.
 
+**Spacing** is normalised by one function, `tidy_markdown` (`app/utils/markdown.py`): blank-line padding is
+collapsed, trailing spaces and repeated horizontal rules are dropped, and the gap a removed marker left is
+closed. It is whitespace only — the words and every markdown construct stay as written, list indentation
+included, and a `---` directly under text is left alone because that is a heading underline, not a separator.
+The prompt also tells the model not to use horizontal rules or decorative spacing, so the clean-up is a safety
+net rather than the fix.
+
+It is applied at three points, which is everything a reader sees:
+
+| Where | Why |
+|---|---|
+| the final answer (`strip_unknown_markers`) | what the RM reads |
+| terminal replies (`app/graph/nodes/terminal_nodes.py`) | greetings, declines and clarification questions take a different path and would otherwise be untidied |
+| evidence (`strip_source_ref_tokens`) | the sufficiency check and the final agent read it; a procedure flattened here is reproduced flattened in the answer |
+
+Deliberately **not** applied where text is meant to become one line: the results overview
+(`format_results_overview`), the handoff context (`build_handoff_context`) and chat history (`_clean`) each
+join on whitespace on purpose, because they are compact one-line summaries, not content to reproduce.
+
 ### Scoping with request metadata
 
 The orchestrator extracts the client, portfolio ids, time range and topics from the message. Portfolio ids are taken
@@ -589,6 +631,62 @@ Request metadata:
 - `active_portfolios`: list of `{"id": ...}`; accepted, but not used to scope portfolio queries.
 - `tool_outputs` (request field): accepted for compatibility, ignored.
 
+### Progress steps the RM sees
+
+While a turn runs, each node writes a MessageLog entry to the chat (`UNIQUE_STEPS_ENABLED`). A step opens with
+what is being done and, when the node finishes, is replaced by what it found. All wording is RM-facing: business
+language only, never a tool name, agent id, node name or internal check, and effort is shown as counts so a long
+wait has a visible reason.
+
+| Step | Opens with | Closes with (examples) |
+|---|---|---|
+| orchestrator | Reading your question and deciding what to do | `Understood your question, I'll look into portfolio data, in 2 steps` · `Answered you directly, nothing to look up for this one` |
+| stage dispatch | `Step 1 of 2: bringing in portfolio data` (one per stage; omitted when there is no plan) | same text, marked done |
+| each agent | `Portfolio Insights Agent: looking up portfolio data` | `data retrieved in 3 lookups (~46K tokens, 12 sources)` |
+| reduce outputs | Going through everything that came back | `Went through ~86K tokens of information` · `Synthesised ~900K tokens of information into ~57K tokens to work from` |
+| sufficiency | Checking the answer covers your question | `All checks passed, your question is fully covered` · `Something was still missing, going back to fetch it (1 detail)` |
+| final | Writing your response | `Your response is ready, backed by 6 references` |
+
+Where the wording lives: fixed opening labels in `STEP_LABELS` (`app/constants.py`), the shared vocabulary and
+size helpers in `app/graph/step_text.py`, and the closing text in the `describe_*` function next to each node.
+A node whose step text depends on the state passes `label=` to `traced_node` (only the stage announcement does).
+Token figures are estimates from `estimate_tokens`, the same sizer map-reduce uses.
+
+### Progress bar (off by default)
+
+Alongside the steps, a turn can drive the percentage bar on the assistant message via Unique's
+`MessageExecution` API (`app/services/unique_progress.py`). **Disabled unless switched on**, because the API
+accepts only `type=DEEP_RESEARCH` and how the UI renders that has to be seen in the environment first.
+
+To enable, either add `UNIQUE_PROGRESS_ENABLED: bool = False` to `app/config.py` and set it in `.env`, or set
+an environment variable of that name — both are honoured, so a container needs no code change.
+
+How the percentage is derived, since a turn has no fixed length:
+
+- Each node carries a **relative weight** (`app/graph/progress.py`): orchestrator 1, each agent 5, reduce 2,
+  sufficiency 1, final 3. Only the ratios matter; nodes that just do bookkeeping weigh 0.
+- The turn starts with a total of 1 (the orchestrator alone). When the orchestrator returns its decision the
+  plan is known, so the total becomes `1 + agents + 2 + 1 + 3`. A greeting or a decline never extends it and
+  completes at once.
+- A **re-plan adds a round to the total mid-turn**. The percentage is a high-water mark and is capped at 99
+  until the turn ends, so the bar holds steady during the extra round instead of jumping backwards — the
+  title changes to "Working out what is still missing" to show it is still working.
+- The bar is updated **when a node starts**, which carries both the work already finished and the title of
+  what is running now; a call is skipped when neither changed, so a turn adds roughly six requests.
+
+A typical two-agent turn reads 5% → 64% → 76% → 82% → 100%. Agents in the same stage run in parallel, so both
+report at the same percentage and the bar only advances once they finish.
+
+### Request context: now, and who is in scope
+
+`format_metadata_block` (`app/agents/formatting.py`) renders the request context every prompt sees, and always opens
+with the current date and time in UTC (`app/utils/datetime_utils.py`), followed by `client_id` when one is selected.
+The orchestrator's copy also carries the RM's `rm_first_name` (`include_rm_name=True`), used only to greet them.
+That block reaches the orchestrator (all four phases), both ReAct agents, the sufficiency check and the final agent,
+so a relative period ("last 30 days", "this quarter", "YTD") is resolved against a real date instead of guessed. The
+portfolio / account ids in scope travel with it: `known_entities` for the orchestrator, sufficiency check and final
+agent, the `<scope>` block for the ReAct agents.
+
 ### Project layout
 
 ```text
@@ -598,13 +696,14 @@ app/
   config.py            all settings (section 5)
   constants.py         names, labels and fixed limits
   routes/              FastAPI routers (agent, llm, webhook)
-  graph/               state, builder, edges, tasks, nodes/, runner
+  graph/               state, builder, edges, tasks, nodes/, runner, step_text (step wording), progress (node weights)
   agents/              orchestrator/, react_agent, admin_agent, sufficiency, final_agent, formatting
   prompts/             one file per use case; orchestrator/ has one file per phase
   schemas/             Pydantic contracts
   tools/               integrations (placeholders) and the registry that selects them
   services/            LLM routing, Unique chat/webhook/SSE, history, citations, evaluation, audit
   components/          reusable, project-independent code
+  utils/               logger, datetime_utils, humanize (counts/sizes), progress (weighted %), markdown (tidying)
   observability/       portable tracing/logging package
 scripts/               SSE forwarder, DB init, project-structure generator
 tests/                 pytest suite
@@ -622,10 +721,44 @@ Depend only on `langchain-core` and `pydantic`, so they can be copied into anoth
 
 ### Integrations
 
-The portfolio and CRM tools in `app/tools/` return deterministic placeholder text. To go live, change only
-`app/tools/registry.py` (portfolio: AAA MCP tools; CRM: Outlook and Fano MCP tools). A provider only needs
-`get_tools() -> list[BaseTool]`; each tool returns a `ToolOutput` (`content` plus `sources`) so citations work
-unchanged.
+The portfolio and client-interaction agents use **MCP tools**, consumed the Unique way: the space owns the MCP
+servers and the user's login to them, and our external module only consumes what Unique sends.
+
+- **Which tools exist:** the space admin enables the AAA, Outlook and Fano connectors (and their tools) for the
+  space. Unique sends the resolved servers on every `unique.chat.external-module.chosen` event as
+  `payload.mcpServers`; tool names arrive namespaced (`outlook_search_emails`). `isConnected` is never used to drop
+  a tool (it is not a login check).
+- **Where they go:** the webhook keeps them in the graph state (`mcp_servers`), so every checkpoint carries them
+  and a resumed run uses the same tools; `build_stage_tasks` hands them to each agent on `AgentTask.mcp_servers`.
+- **Which agent gets what:** configuration only. `MCP_PORTFOLIO_SERVER_IDS` and
+  `MCP_CLIENT_INTERACTION_SERVER_IDS` (`app/config.py` or the environment) list, comma-separated, the Unique MCP
+  server ids each agent may use. Only those servers are used, and **every** tool they send goes to the agent:
+  tools are added dynamically, nothing is listed per tool. The defaults are placeholder ids to be replaced.
+- **Arguments:** no schema validation or transformation on our side. The model sees each tool's own input
+  schema and description, and its arguments are sent unchanged (the account / portfolio id comes from the agent;
+  other parameters have server defaults and are passed only when needed). When the server rejects a call
+  (wrong value or type, missing parameter, `isError` result) it is logged as a warning and the agent gets the
+  server's message plus the tool's expected arguments, so it can correct the call.
+- **Descriptions and instructions:** the server's own `systemPrompt` and its tools' `systemPrompt` /
+  `toolFormatInformation` form a `<tool_guidance>` block appended to the agent's system prompt.
+- **Calls and results:** `unique_sdk.MCP.call_tool_async` as the turn's user, in the turn's chat and assistant
+  message. Results become `ToolOutput`s: one source per record when the tool carries Unique's
+  `referenceMapping`, else one source per call. A record with a real link (an Outlook email's `webLink`) puts it
+  on its source; the others (AAA, Fano) are static content citations.
+- **No connector:** when none of an agent's servers came with the event, its id list is empty, or a call is
+  refused for a missing / expired login, the agent records an `auth_required` failure (never retried, never trips
+  the breaker). The step, the sufficiency check and the final answer tell the RM that no connector was found (or
+  which one is not connected) and to enable it with the Connect button above the message box.
+
+**One reference per document.** A knowledge source answers with one `SourceItem` per cited *passage*, so the same
+document arrives several times under different `source_id`s. `document_key` (`app/services/citations.py`) gives
+those chunks one identity, so they share a single `[sourceN]` marker and the RM is not shown the same document
+twice. Chunks merge only when they carry **both the same title and the same uri**; a source without a uri keeps
+its `source_id` as its identity. Two sources that differ in either field stay separate.
+
+This means a tool's `title` and `uri` are what the RM sees in the reference list. A tool that returns the same
+generic title for different records (for example "Portfolio Summary" for every portfolio) with no uri produces
+entries that look alike but are genuinely distinct; give such sources a distinguishing title.
 
 ### Adding another agent
 
@@ -647,19 +780,66 @@ framework auto-instrumentation are not exported.
 | Span | Kind | Created by |
 |---|---|---|
 | `query` (root: always a new trace, covers the whole turn) | CHAIN | the webhook turn, `/agent/chat`, `/agent/stream` |
-| `step.<name>` | CHAIN | steps outside the graph: `load_history`, `send_reply`, `map_reduce` |
+| `step.<name>` | CHAIN | steps outside the graph: `load_history`, `map_reduce_tool_output`, `map_reduce_evidence` |
 | `node.<graph_node>` | CHAIN | graph nodes that do work (not `stage_dispatch`, `stage_join` or the agent nodes) |
 | `agent.<agent>` | AGENT | ReAct agents and the admin agent (the agent's node) |
 | `tool.<tool>` | TOOL | every tool call and the CLM call |
 | `llm.<caller>` (e.g. `llm.orchestrator.decision`) | LLM | the LLM router, once per call |
 
-- Every span carries `app.correlation_id`, `session.id` (Arize Sessions view) and `user.id`.
+- Every span carries `app.correlation_id`, `session.id` (Arize Sessions view) and `user.id`. A span that ends
+  without a failure has the OK status; a failed one has the ERROR status.
+- The `query` root carries the token totals of the whole query over all its LLM calls: `app.query.llm_call_count`
+  and `app.query.token_count.prompt` / `.completion` / `.total` (`.estimated` is true when a provider reported no
+  usage and counts were estimated). Reply delivery of webhook turns is part of the root; it shows
+  `app.reply.delivery_ms`. On webhook turns the root's output is always the reply the RM saw, also for a turn that
+  was stopped, timed out or failed (the Arize AX Sessions view and session evals read each turn from it); the
+  failure itself is the span's status and exception event.
 - The root, node, agent and tool spans carry input and output, and the OpenInference `graph.node.id` /
-  `graph.node.parent_id` (and `agent.name` on agents) that the Arize AX agent graph is built from. `app.graph.step`
-  numbers them in start order, and `app.graph.stage` shows which agents ran in parallel.
-- LLM spans carry model, provider, input/output messages (with tool calls) and token counts (estimated, flagged with
-  `app.token_count.estimated`, when the provider returns none), which Arize AX uses for cost. Retried attempts are
-  `retry` events on the span.
+  `graph.node.parent_id` (and `agent.name` on agents) that the Arize AX agent graph is built from. Every span is its
+  own graph node: `graph.node.name` is the plain name and `graph.node.id` is that name the first time in a query,
+  then `name#2`, `name#3` (parallel calls of one tool, an agent re-run on a replan), so Arize never merges them into
+  one node with their latencies added up (group dashboards by `graph.node.name`, not `graph.node.id`, to keep one
+  row per node). `app.graph.step` numbers them in start order, and `app.graph.stage` shows
+  which agents ran in parallel. Node and agent outputs are indented text, so long texts keep their line breaks. An
+  agent's input also shows the extra instruction of a repeated (re-fetch) attempt.
+- Latency is never added up across parallel work. Every span's own duration is its wall-clock time, so the root
+  is the turn, an agent span is that agent's run, and parallel agents or tool calls overlap instead of stacking.
+  Tool spans carry the call's own latency (`app.tool.latency_ms`, retries included, waiting for a free parallel slot
+  excluded) and `app.tool.step`, the agent step it ran in (calls with the same step ran in parallel). Agent spans
+  carry `app.agent.tool_latency_ms`, the wall-clock time the agent spent waiting on tool calls: three parallel 20 s
+  calls count 20 s, not 60 s. The Arize AX Timeline tab shows parallel calls as overlapping bars.
+- Tool spans carry the keys the Arize AX tool view reads: `tool.name`, `tool.description`, `tool.json_schema` (the
+  tool in the OpenAI tool format), `tool.id` (the model's tool-call id, which links the span to the LLM call that
+  asked for it) and the arguments as `tool.parameters` and `input.value` (`input.mime_type` `application/json`).
+  The schema is recorded in every content mode; the arguments as `PHOENIX_CAPTURE_MESSAGE_CONTENT` allows.
+- LLM spans carry model (`llm.model_name`, which Arize AX prices), provider (`llm.provider`), `llm.system`, the
+  tools offered to the model (`llm.tools`, read by the tool-calling and trajectory evals), input/output messages
+  with tool calls, `input.value` = the call's task (the first user message, which Arize AX evals read as the
+  question; later user messages are follow-up instructions and an agent step ends with a tool result),
+  `llm.finish_reason` when the provider reports it (OpenAI-compatible, and Unique when its reply carries
+  `finish_reason` / `finishReason`; never guessed), and token counts (estimated, flagged with
+  `app.token_count.estimated`, when the provider returns none). Token totals on the root and map-reduce spans use
+  `app.*` keys on purpose: Arize AX prices only LLM spans and would count `llm.token_count.*` on a parent twice.
+- Outputs that are JSON (a tool result, a structured LLM reply) have `output.mime_type` `application/json`.
+- A span holds up to 1024 attributes (`max_span_attributes`; the OpenTelemetry default is 128). Past the limit
+  OpenTelemetry silently drops the oldest ones, such as `session.id`, the span kind and the model name, and a long
+  agent run's LLM span (one attribute per message and tool call) can pass 128. An `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`
+  set in the environment wins.
+- Retries: every failed attempt that is retried is a `retry` event with its reason (error type, message, HTTP status
+  when known): on the LLM span, on the tool span (tool calls and the CLM call), and on `node.orchestrator` /
+  `node.sufficiency_check` when an LLM reply was rejected and asked again.
+- Map-reduce: one step span per reduction, at agent level (`step.map_reduce_tool_output`, a large tool result) and
+  at synthesis level (`step.map_reduce_evidence`, an agent's evidence block), traced as one activity however many
+  LLM calls it takes. Its input is the original content, its prompt is the goal and context it consolidates for
+  (`app.map_reduce.goal` / `.context`) and its output is the final consolidated text, all as the content mode allows
+  (a step inside the query: nothing in `off` or `partial`, trimmed in `short`). Its internal LLM calls are
+  content-free LLM spans under the step (model, provider, token counts and
+  latency; no prompt or reply), so Arize AX prices them with the rest of the query. The step shows the calls made
+  (`app.map_reduce.llm_call_count`), the content size in and out (`app.map_reduce.input_tokens` /
+  `output_tokens`), the tokens those calls consumed (`app.map_reduce.token_count.*`) and the reasons of failed
+  calls. Failed parts mark the step failed.
+- Custom metrics: the Arize AX queries are in `app/observability/context.py`, written in Arize AQL (dotted columns
+  in double quotes, `FILTER (WHERE ...)`, no `IN` or `COALESCE`).
 - Failures: the span is marked failed with "where: what" as status, an exception event, `error.type`,
   `app.error.kind` / `app.error.where` and the HTTP status/body of SDK errors. Handled fallbacks (orchestrator safe
   default, unverified sufficiency check, fallback final answer, history fallbacks) mark their span failed too; the

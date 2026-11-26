@@ -4,6 +4,7 @@ import json
 import time
 from typing import Any, AsyncGenerator
 
+from app.constants import ENTRYPOINT_AGENT_STREAM
 from app.graph.runner import run_turn
 from app.observability import Attr, record_failure, set_attributes, start_trace
 from app.utils.logger import logger, preview
@@ -51,6 +52,7 @@ async def stream_chat_events(
                 message=message,
                 metadata=metadata or {},
                 tool_outputs=tool_outputs or [],
+                entrypoint=ENTRYPOINT_AGENT_STREAM,
             )
         except Exception as exc:
             logger.error(

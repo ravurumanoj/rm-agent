@@ -1,28 +1,33 @@
 [project]
 name = "rm-agent"
-version = "0.1.0"
-description = "Agentic AI FastAPI assistant for relationship managers."
+version = "0.1.0rc1"
+description = "Add your description here"
 readme = "README.md"
-authors = [
-    { name = "ravurumanoj", email = "ravurumanojkld@gmail.com" }
-]
-requires-python = ">=3.14"
+requires-python = ">=3.14,<3.15"
+
 dependencies = [
     "arize-otel>=0.14.1",
-    "fastapi>=0.141.1",
+    "arize-phoenix>=20.9.0",
+    "fastapi==0.141.1",
+    "httpx==0.28.1",
     "langchain-classic>=1.0.8",
-    "langchain-core>=1.6.2",
-    "langgraph>=1.2.11",
+    "langchain-community==0.4.2",
+    "langchain-core==1.6.2",
+    "langchain-openai==1.6.2",
+    "langgraph==1.2.11",
     "langgraph-checkpoint-postgres>=3.1.2",
-    "openinference-instrumentation-langchain>=0.1.30",
-    # <1.45: arize-otel 0.14.1 reads OTLPSpanExporter._headers, removed in opentelemetry 1.45.0
+    "openinference-instrumentation-langchain>=0.1.76",
     "opentelemetry-exporter-otlp>=1.38.0,<1.45",
     "opentelemetry-sdk>=1.38.0,<1.45",
     "psycopg[binary]>=3.3.5",
     "pydantic>=2.13.5",
-    "pydantic-settings>=2.15.0",
-    "python-dotenv>=1.2.3",
-    "sqlalchemy>=2.0.52",
+    "pydantic-settings==2.14.2",
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
+    "pytest-html>=4.2.0",
+    "python-dotenv>=1.2.4",
+    "sqlalchemy==2.0.52",
+    "unique-sdk>=2026.38.0",
     "uvicorn[standard]>=0.52.4",
 ]
 
@@ -39,23 +44,6 @@ py-modules = ["main"]
 [tool.setuptools.packages.find]
 include = ["app*"]
 
-[tool.uv]
-package = true
-
-[project.optional-dependencies]
-unique = [
-    "unique-sdk>=2026.36.2",
-]
-openai = [
-    "langchain-openai>=1.6.1",
-]
-phoenix = [
-    "arize-phoenix>=8.0.0",
-    "openinference-instrumentation-langchain>=0.1.30",
-    "opentelemetry-exporter-otlp>=1.38.0,<1.45",
-    "opentelemetry-sdk>=1.38.0,<1.45",
-]
-
 
 [dependency-groups]
 dev = [
@@ -68,3 +56,13 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+
+[tool.uv]
+package = true
+allow-insecure-host = ["repo.artifactory-dogen.group.echonet"]
+environments = ["sys_platform == 'linux'", "sys_platform == 'win32'"]
+
+[[tool.uv.index]]
+name = "artifactory"
+url = "https://repo.artifactory-dogen.group.echonet/artifactory/api/pypi/pypi/simple"
+default=true

@@ -9,9 +9,9 @@ joined name when it opens its span.
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Iterator
 
 _call_name: ContextVar[str] = ContextVar("llm_call_name", default="")
 
@@ -22,7 +22,7 @@ def current_llm_call_name() -> str:
 
 
 @contextmanager
-def llm_call(name: str) -> Iterator[None]:
+def llm_call(name: str) -> Generator[None]:
     """Label LLM calls made inside the block; nested labels are joined with dots."""
     parent = _call_name.get()
     token = _call_name.set(f"{parent}.{name}" if parent and name else (name or parent))

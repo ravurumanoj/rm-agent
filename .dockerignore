@@ -1,0 +1,10 @@
+# Ignore everything
+*
+
+# Allow files and folders with a pattern starting with !
+!app
+!main.py
+!pyproject.toml
+!uv.lock
+!.pre-commit-config.yaml
+!README.md

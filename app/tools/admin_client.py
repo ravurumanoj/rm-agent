@@ -12,9 +12,10 @@ from typing import Any
 
 from app.components.react.models import SourceItem, ToolOutput
 from app.config import settings
-from app.constants import SOURCE_REF_TOKEN
+from app.constants import NODE_ADMIN_AGENT, SOURCE_REF_TOKEN
 from app.services.unique_sdk_client import configure_unique_sdk
 from app.utils.logger import logger
+from app.utils.timeouts import node_timeout_seconds
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -72,7 +73,8 @@ class AdminSubagent:
             assistant_id=self.clm_assistant_id,
             chat_id=self.clm_chat_id,
             text=self.query,
-            max_wait=settings.ADMIN_AGENT_TIMEOUT_SECONDS,
+            # Waits as long as the admin node may run (NODE_TIMEOUT_OVERRIDES["admin_agent"]), so one setting rules.
+            max_wait=node_timeout_seconds(NODE_ADMIN_AGENT),
             **optional,
         )
         logger.info(

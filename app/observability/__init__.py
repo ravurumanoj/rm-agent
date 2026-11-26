@@ -7,7 +7,8 @@ Integration in four steps:
 
 1. Startup
     setup_observability(ObservabilityConfig(service_name="my-app", project_name="my-app",
-                                            backend="arize", space_id=SPACE_ID, api_key=API_KEY))
+                                            backend="arize", space_id=SPACE_ID, api_key=API_KEY,
+                                            content_mode="full"))  # full | short | partial | off, see content.py
     configure_logging(service_name="my-app", log_format="json", loggers=["my_app"],
                       log_file="logs/app.log", audit_log_file="logs/audit.log")
 
@@ -25,6 +26,8 @@ Integration in four steps:
     with start_llm_span(caller="router.classify", model=m, provider="openai", messages=msgs) as span:
         record_llm_response(span, output=text, usage=normalize_token_usage(raw_usage), messages=msgs)
     A handled failure: record_failure(span, exc, where="router fell back to the default route")
+    Token totals of a block: with track_token_usage() as usage: ...; set_attributes(span, usage.attributes("app.x"))
+    (start_trace does this for the whole query; quiet_llm_spans() records a block's LLM calls without content)
 
 4. Shutdown
     shutdown_observability()
@@ -42,10 +45,21 @@ from app.observability.context import (
     query_context,
     reset_query_context,
 )
+from app.observability.content import (
+    CONTENT_FULL,
+    CONTENT_MODES,
+    CONTENT_OFF,
+    CONTENT_PARTIAL,
+    CONTENT_SHORT,
+    capture_content,
+    content_mode,
+    content_value,
+)
 from app.observability.conventions import Attr, LogField, LogStream, SpanKind, SpanName
 from app.observability.llm import (
     estimate_token_usage,
     normalize_token_usage,
+    quiet_llm_spans,
     record_llm_response,
     start_llm_span,
 )
@@ -62,6 +76,7 @@ from app.observability.setup import (
 from app.observability.spans import (
     mark_error,
     record_current_failure,
+    record_current_retry,
     record_error,
     record_failure,
     record_output,
@@ -74,19 +89,29 @@ from app.observability.spans import (
     start_tool_span,
     start_trace,
 )
+from app.observability.usage import TokenUsage, query_token_usage, track_token_usage
 
 __all__ = [
     "Attr",
     "BACKEND_ARIZE",
     "BACKEND_OTLP",
+    "CONTENT_FULL",
+    "CONTENT_MODES",
+    "CONTENT_OFF",
+    "CONTENT_PARTIAL",
+    "CONTENT_SHORT",
     "LogField",
     "LogStream",
     "ObservabilityConfig",
     "QueryContext",
     "SpanKind",
     "SpanName",
+    "TokenUsage",
     "bind_query_context",
+    "capture_content",
     "configure_logging",
+    "content_mode",
+    "content_value",
     "correlation_fields",
     "current_query_context",
     "estimate_token_usage",
@@ -98,7 +123,9 @@ __all__ = [
     "new_correlation_id",
     "normalize_token_usage",
     "query_context",
+    "quiet_llm_spans",
     "record_current_failure",
+    "record_current_retry",
     "record_error",
     "record_failure",
     "record_llm_response",
@@ -115,4 +142,6 @@ __all__ = [
     "start_span",
     "start_tool_span",
     "start_trace",
+    "query_token_usage",
+    "track_token_usage",
 ]

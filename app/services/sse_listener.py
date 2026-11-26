@@ -158,12 +158,14 @@ async def process_event(
                 return
 
             event_assistant_id = payload.get("assistantId")
+            event_user_id = event_data.get("userId")
             chat_id = payload.get("chatId") or payload.get("chatid") or "-"
 
             # Filter by assistant only when SSE_ASSISTANT_ID is configured.
             if (
-                settings.SSE_ASSISTANT_ID
-                and event_assistant_id != settings.SSE_ASSISTANT_ID
+                (settings.SSE_ASSISTANT_ID
+                and event_assistant_id != settings.SSE_ASSISTANT_ID)
+                or event_user_id != settings.UNIQUE_USER_ID
             ):
                 logger.info(
                     "[SSE] event_ignored reason=other_assistant event=%s event_id=%s assistant_id=%s",

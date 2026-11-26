@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.components.resilience import AUTH_REQUIRED, CIRCUIT_OPEN, TIMED_OUT, ErrorKind
+from app.constants import AGENT_DISPLAY_NAMES, AGENT_ORDER, AGENT_TERMINATED_TIMEOUT
 from app.schemas.agent_io import AgentResult
 from app.schemas.orchestrator import ExecutionPlan, ExtractedEntities
 from app.schemas.sufficiency import RefetchInstruction, SufficiencyVerdict
 from app.services.citations import strip_source_ref_tokens
+from app.utils.datetime_utils import current_datetime_line
 
 
 def format_entities(entities: ExtractedEntities) -> str:
@@ -25,12 +28,55 @@ def format_entities(entities: ExtractedEntities) -> str:
     return "\n".join(lines) or "- none specified"
 
 
-def format_metadata_block(metadata: dict[str, Any]) -> str:
-    """Request context as prompt text. Active portfolios are left out on purpose: portfolio IDs come only from
-    what the RM types, via the orchestrator's extracted entities."""
+def format_client_emails(contacts: dict[str, list[str]] | None, accounts: list[str]) -> str:
+    """The account -> client email mapping a mailbox search may use, one line per account in scope.
+
+    Accounts with nothing on file are listed as such, so the agent says so instead of inventing an address. An
+    address stored under another key the turn resolved (for example the client id) is listed too.
+    """
+    contacts = contacts or {}
+    ordered = list(dict.fromkeys([*accounts, *sorted(contacts)]))
+    lines = [
+        f"- account {account}: {', '.join(contacts[account])}"
+        if contacts.get(account)
+        else f"- account {account}: no email on file (never guess one)"
+        for account in ordered
+    ]
+    return "\n".join(lines) or "- no account in scope, so no mailbox can be searched"
+
+
+def format_metadata_block(
+    metadata: dict[str, Any],
+    contacts: dict[str, list[str]] | None = None,
+    accounts: list[str] | None = None,
+    *,
+    include_rm_name: bool = False,
+) -> str:
+    """Request context as prompt text: when the turn is running, the client in scope, and the client email
+    addresses on file for each account.
+
+    The current date and time is always present so every prompt that shows this block can resolve relative periods
+    ("last 30 days", "this quarter") instead of guessing. Active portfolios are left out on purpose: portfolio IDs
+    come only from what the RM types, via the orchestrator's extracted entities.
+
+    The addresses are here because they are the only ones a mailbox search may use. When `accounts` is given, the
+    accounts with nothing on file are named too: saying so outright stops an address being invented for them.
+
+    include_rm_name adds the RM's first name, for the orchestrator's greetings only.
+    """
+    lines = [f"- current_datetime: {current_datetime_line()}"]
+    rm_first_name = str(metadata.get("first_name") or "").strip()
+    if include_rm_name and rm_first_name:
+        lines.append(f"- rm_first_name: {rm_first_name}")
     if metadata.get("client_id"):
-        return f"- client_id: {metadata['client_id']}"
-    return "- none"
+        lines.append(f"- client_id: {metadata['client_id']}")
+    for account, emails in sorted((contacts or {}).items()):
+        if emails:
+            lines.append(f"- client_email[{account}]: {', '.join(emails)}")
+    missing = [account for account in (accounts or []) if not (contacts or {}).get(account)]
+    if missing:
+        lines.append(f"- no client email on file for: {', '.join(missing)} (never guess one)")
+    return "\n".join(lines)
 
 
 def format_plan(plan: ExecutionPlan | None) -> str:
@@ -53,6 +99,56 @@ def format_results_overview(results: dict[str, AgentResult], *, max_chars: int =
             summary = summary[: max_chars - 3] + "..."
         lines.append(f"- {agent} [{result.status}, attempt {result.attempt}]: {summary or '(empty)'}")
     return "\n".join(lines)
+
+
+# Why a call failed, in words the sufficiency check and the final answer can pass on to the RM.
+_FAILED_CALL_PHRASES = {
+    TIMED_OUT: "timed out: the source took too long to respond",
+    ErrorKind.RETRYABLE.value: "failed: the source is temporarily unavailable",
+    CIRCUIT_OPEN: "was skipped: the source is temporarily unavailable",
+}
+
+
+def _clip(value: Any, limit: int) -> str:
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def format_retrieval_issues(results: dict[str, AgentResult]) -> str:
+    """Every lookup that failed, with what it asked for and why in plain words; "(none)" when nothing failed.
+
+    Built from the agent results rather than the evidence text, so it survives evidence consolidation. The
+    sufficiency check reports these as data gaps instead of re-planning, and the final answer tells the RM what
+    could not be retrieved and why.
+    """
+    lines = []
+    connectors_reported: set[str] = set()
+    for agent in sorted(results, key=AGENT_ORDER.index):
+        result = results[agent]
+        name = AGENT_DISPLAY_NAMES.get(agent, agent)
+        for record in result.tool_calls:
+            if record.succeeded:
+                continue
+            if record.error_kind == AUTH_REQUIRED:
+                # One line per connector, however many calls hit it: the RM's fix is the same for all of them.
+                connector = record.connector or record.tool_name
+                if connector not in connectors_reported:
+                    connectors_reported.add(connector)
+                    lines.append(f"- {name}: CONNECTOR NOT CONNECTED - {record.error}")
+                continue
+            asked = ", ".join(f"{key}={_clip(value, 80)}" for key, value in record.arguments.items())
+            why = _FAILED_CALL_PHRASES.get(record.error_kind or "") or (
+                f"was rejected: {_clip(record.error or 'no details', 160)}"
+            )
+            lines.append(f"- {name}: {record.tool_name}({asked}) {why}")
+        if result.error:
+            how = (
+                "took too long and was stopped"
+                if result.terminated_reason == AGENT_TERMINATED_TIMEOUT
+                else "stopped after a technical problem"
+            )
+            lines.append(f"- {name}: the lookup {how}; anything it did not return is unavailable")
+    return "\n".join(lines) or "(none)"
 
 
 def format_refetch_instructions(instructions: list[RefetchInstruction]) -> str:
@@ -85,8 +181,8 @@ def format_sufficiency_report(verdict: SufficiencyVerdict | None) -> str:
         lines.append(f"Needed from RM: {human.question} (fields: {', '.join(human.missing_fields) or 'n/a'}; {human.reason})")
     if verdict.data_gaps:
         lines.append(
-            "Data gaps (state each plainly and never fill it with guessed content; show no data section for it, "
-            "except a one-line 'not specified in the retrieved documents' entry where a procedure answer has that "
-            "section): " + "; ".join(verdict.data_gaps)
+            "Data gaps (state each in one short plain sentence where the data would have appeared; never a section, "
+            "callout or guessed content; for a procedure part the documents do not cover, one line saying they do "
+            "not specify it): " + "; ".join(verdict.data_gaps)
         )
     return "\n".join(lines)

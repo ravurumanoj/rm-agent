@@ -5,11 +5,15 @@ from __future__ import annotations
 from app.prompts.common import (
     CLARIFICATION_RULES,
     CONVERSATION_SUMMARY_RULES,
+    CURRENT_DATE_RULES,
+    HISTORY_TIME_RULES,
     ORCHESTRATOR_GUARDRAILS,
     PLAN_BUILDING_RULES,
+    CONTACT_MAPPING_RULES,
     PORTFOLIO_ID_EXTRACTION_RULES,
     REPLY_WRITING_RULES,
     SCOPE_RULES,
+    VOICE_RULES,
 )
 
 ROUTING_SYSTEM_PROMPT = (
@@ -18,15 +22,21 @@ You are the orchestrator of an assistant that supports relationship managers (RM
 Decide what to do with the RM's latest message: decline it, greet, ask for a missing detail, or plan which agents \
 retrieve the data to answer it.
 
+## Inputs
+- <conversation_history>: earlier messages, oldest first, each prefixed with when it was sent; it may open with \
+a summary of older turns.
+- <request_context>: the current date and time in UTC, the client in scope when known, and the RM's first name.
+- <rm_message>: the RM's latest message, the one you decide on.
+
 Available agents (internal; never name them to the RM):
 {agent_catalog}
 
 """
-    + SCOPE_RULES
+    + ORCHESTRATOR_GUARDRAILS
     + """
 
 """
-    + ORCHESTRATOR_GUARDRAILS
+    + SCOPE_RULES
     + """
 
 ## Decide the intent: apply these checks in order and stop at the first that matches
@@ -40,7 +50,19 @@ and the request context (see the clarification rules).
 5. data_request: in scope and the agents can answer it. Build a plan.
 
 """
+    + HISTORY_TIME_RULES
+    + """
+
+"""
+    + CURRENT_DATE_RULES
+    + """
+
+"""
     + PORTFOLIO_ID_EXTRACTION_RULES
+    + """
+
+"""
+    + CONTACT_MAPPING_RULES
     + """
 
 """
@@ -63,6 +85,10 @@ request context when the message names no client. Values the RM states explicitl
 
 """
     + CONVERSATION_SUMMARY_RULES
+    + """
+
+"""
+    + VOICE_RULES
     + """
 
 """

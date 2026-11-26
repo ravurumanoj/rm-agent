@@ -5,6 +5,7 @@ from typing import Any, Iterable, Optional
 
 from app.schemas.citations import CitationChunk, CitationReference, ContentReference
 from app.utils.logger import logger
+from app.utils.markdown import tidy_markdown
 
 
 SOURCE_MARKER_PATTERN = r"\[source(\d+)\]"
@@ -14,8 +15,25 @@ SOURCE_REF_TOKEN_PATTERN = re.compile(r"\[\[ref:[^\]]*\]\]")
 
 
 def strip_source_ref_tokens(text: str) -> str:
-    """Drop unresolved source tokens, for text shown without the citation context (handoff, overviews)."""
-    return re.sub(r"[ \t]{2,}", " ", SOURCE_REF_TOKEN_PATTERN.sub("", text or "")).strip()
+    """Drop unresolved source tokens and close the gaps they leave, keeping the text's own structure.
+
+    This runs over evidence that later LLM calls read, so the clean-up must not flatten it: a procedure whose
+    sub-steps lose their indentation here is read, and reproduced, flattened by the final answer.
+    """
+    return tidy_markdown(SOURCE_REF_TOKEN_PATTERN.sub("", text or ""))
+
+
+def document_key(content_id: str, title: str, uri: str) -> str:
+    """Identity of the document a chunk belongs to, for merging chunks into one reference.
+
+    A knowledge source answers with one entry per cited passage, so the same document arrives several times with
+    a different id but the same name and link. To the RM those are one reference: the link they open is the same.
+
+    Only merged when there is a link to compare, and then only when the name matches too, so two sources that
+    differ in either stay separate. Without a link the id is the identity, as before.
+    """
+    link = (uri or "").strip().lower()
+    return f"doc:{(title or '').strip().lower()}|{link}" if link else f"id:{content_id}"
 
 
 class ReferenceManager:
@@ -61,11 +79,17 @@ class ReferenceManager:
         self._references.clear()
 
     def register_chunks(self, chunks: Iterable[CitationChunk], snippet_max_len: int = 280) -> list[CitationReference]:
-        """Register chunks and return their references; a chunk seen before keeps its first marker."""
-        by_content_id = {ref.content_id: ref for ref in self._references}
+        """Register chunks and return their references; a document seen before keeps its first marker.
+
+        One reference per document, not per chunk: several passages of the same document share one [sourceN],
+        so the RM is not shown the same document twice. The returned list stays aligned with `chunks`, with the
+        existing reference repeated for a chunk that merged into an earlier one.
+        """
+        by_document = {document_key(ref.content_id, ref.title, ref.uri): ref for ref in self._references}
         registered: list[CitationReference] = []
         for chunk in chunks:
-            existing = by_content_id.get(chunk.content_id)
+            key = document_key(chunk.content_id, chunk.title, chunk.uri)
+            existing = by_document.get(key)
             if existing is not None:
                 registered.append(existing)
                 continue
@@ -85,9 +109,12 @@ class ReferenceManager:
                 metadata=dict(chunk.metadata),
             )
             self._references.append(ref)
-            by_content_id[chunk.content_id] = ref
+            by_document[key] = ref
             registered.append(ref)
             self._next_index += 1
+        merged = len(registered) - len({ref.source_number for ref in registered})
+        if merged:
+            logger.info("[CITATION] merged_duplicate_chunks=%s (same document returned as several chunks)", merged)
         logger.debug("[CITATION] registered_chunks=%s total_references=%s", len(registered), len(self._references))
         return registered
 

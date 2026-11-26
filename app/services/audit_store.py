@@ -1,0 +1,36 @@
+"""Postgres store for the compliance audit trail (table query_audit).
+
+Self-contained: it only needs app.db. The write runs the blocking SQLAlchemy work in a thread and RAISES on
+failure (including when Postgres is disabled), so the caller decides how to degrade.
+
+Insert-only by design. There is no update call here and there should never be one: a record that can be changed
+after the fact is not an audit trail. The only deletion is the retention sweep. A repeated correlation id — a
+resumed turn reaching the end twice, say — is ignored rather than overwriting the first record.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+from sqlalchemy.dialects.postgresql import insert
+
+from app.db import session as db_session
+from app.db.models import QueryAudit
+
+
+def store_enabled() -> bool:
+    return db_session.SessionLocal is not None
+
+
+def _write(values: dict) -> None:
+    # The first record of a turn is the one that stands; a later duplicate changes nothing.
+    statement = insert(QueryAudit).values(**values).on_conflict_do_nothing(index_elements=["correlation_id"])
+    with db_session.session_scope() as session:
+        session.execute(statement)
+
+
+async def record(values: dict) -> None:
+    """Insert one audit row. Raises on failure, so the caller decides how to report it."""
+    if not store_enabled():
+        raise RuntimeError("Postgres is disabled (POSTGRES_ENABLED=false)")
+    await asyncio.to_thread(_write, values)

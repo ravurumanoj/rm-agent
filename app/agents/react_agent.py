@@ -6,23 +6,35 @@ import time
 from dataclasses import replace
 from functools import partial
 
+from langchain_core.tools import BaseTool
+
 from app.agents.agent_result import build_agent_result
 from app.agents.base import BaseAgent
-from app.agents.formatting import format_entities, format_metadata_block
+from app.agents.formatting import format_client_emails, format_entities, format_metadata_block
+from app.agents.orchestrator.context import neutralize_delimiters
 from app.components.react import ReActConfig, ReActRunner
+from app.components.react.models import ToolCallRecord
+from app.components.resilience import AUTH_REQUIRED, connector_not_connected_message
 from app.config import settings
-from app.constants import AGENT_STATUS_NO_DATA, AGENT_STATUS_OK, AGENT_TO_NODE
+from app.constants import (
+    AGENT_CLIENT_INTERACTION,
+    AGENT_STATUS_NO_DATA,
+    AGENT_STATUS_OK,
+    AGENT_TERMINATED_NO_TOOLS,
+    AGENT_TO_NODE,
+)
 from app.prompts.react import (
     AGENT_TASK_USER_TEMPLATE,
+    CLIENT_EMAILS_BLOCK_TEMPLATE,
     CONVERSATION_BLOCK_TEMPLATE,
     EXTRA_INSTRUCTION_BLOCK_TEMPLATE,
     HANDOFF_BLOCK_TEMPLATE,
     REACT_FORCE_FINAL_MESSAGE,
 )
 from app.schemas.agent_io import AgentResult, AgentTask
-from app.observability import Attr, start_agent_span, start_tool_span
+from app.observability import Attr, record_current_retry, start_agent_span, start_tool_span
 from app.services.map_reduce import agent_goal, reduce_large_observations
-from app.services.observability import record_agent_result, record_tool_call
+from app.services.observability import agent_span_input, record_agent_result, record_tool_call
 from app.tools.base import ToolProvider
 from app.utils.logger import logger, preview
 
@@ -43,35 +55,65 @@ class ReActAgent(BaseAgent):
             retry_max_delay=settings.TOOL_RETRY_MAX_DELAY,
             retry_jitter_ratio=settings.RETRY_JITTER_RATIO,
             retry_on_timeout=settings.TOOL_RETRY_ON_TIMEOUT,
-            # Each agent's tools come from one server (portfolio: AAA MCP; client interaction: CRM MCP).
+            # Agent-level default; each MCP tool names its own server's breaker (mcp:<server>) in its metadata.
             breaker_key=f"tools:{agent_id}",
             breaker_failure_threshold=settings.CIRCUIT_BREAKER_FAILURE_THRESHOLD,
             breaker_cooldown_seconds=settings.CIRCUIT_BREAKER_COOLDOWN_SECONDS,
-            tool_span=start_tool_span,  # one TOOL span per MCP tool call
+            tool_span=start_tool_span,  # one TOOL span per MCP tool call, with the tool's input schema (as the model sees it)
             on_tool_result=record_tool_call,
+            on_retry=record_current_retry,  # why an attempt failed, as a retry event on the tool span
         )
 
     def build_user_prompt(self, task: AgentTask) -> str:
-        handoff = HANDOFF_BLOCK_TEMPLATE.format(handoff_context=task.handoff_context) if task.handoff_context else ""
+        handoff = (
+            HANDOFF_BLOCK_TEMPLATE.format(handoff_context=neutralize_delimiters(task.handoff_context))
+            if task.handoff_context
+            else ""
+        )
         extra = (
             EXTRA_INSTRUCTION_BLOCK_TEMPLATE.format(attempt=task.attempt, extra_instruction=task.extra_instruction)
             if task.extra_instruction
             else ""
         )
         conversation = (
-            CONVERSATION_BLOCK_TEMPLATE.format(conversation_summary=task.conversation_summary)
+            CONVERSATION_BLOCK_TEMPLATE.format(conversation_summary=neutralize_delimiters(task.conversation_summary))
             if task.conversation_summary
+            else ""
+        )
+        # Client email addresses go only to the agent that searches mailboxes; nobody else needs them.
+        emails = (
+            CLIENT_EMAILS_BLOCK_TEMPLATE.format(
+                client_emails=format_client_emails(task.client_contacts, task.entities.portfolio_ids)
+            )
+            if self.agent_id == AGENT_CLIENT_INTERACTION
             else ""
         )
         return AGENT_TASK_USER_TEMPLATE.format(
             objective=task.objective,
-            rm_message=task.rm_message,
+            rm_message=neutralize_delimiters(task.rm_message),
             conversation_block=conversation,
             context_block=format_metadata_block(task.metadata),
             entities_block=format_entities(task.entities),
+            client_emails_block=emails,
             handoff_block=handoff,
             extra_instruction_block=extra,
         )
+
+    def _resolve_tools(self, task: AgentTask) -> tuple[list[BaseTool], str, list[ToolCallRecord]]:
+        """This run's tools, their guidance for the system prompt, and one failed record per connector that is
+        missing or not connected, so the check and the answer tell the RM to connect it."""
+        resolved = self._tool_provider.resolve(task)
+        records = [
+            ToolCallRecord(
+                iteration=0,
+                tool_name=f"{name} connector" if name else "data connector",
+                error=connector_not_connected_message(name),
+                error_kind=AUTH_REQUIRED,
+                connector=name,
+            )
+            for name in resolved.missing_connectors
+        ]
+        return resolved.tools, resolved.guidance, records
 
     def _run_config(self, task: AgentTask) -> ReActConfig:
         """Per-run config: the map-reduce hook needs this task's objective as its goal."""
@@ -82,7 +124,7 @@ class ReActAgent(BaseAgent):
             reduce_observations=partial(
                 reduce_large_observations,
                 llm=self.llm,
-                goal=agent_goal(task.objective),
+                goal=agent_goal(task.objective, task.rm_message),
                 context=format_entities(task.entities),
             ),
         )
@@ -97,15 +139,32 @@ class ReActAgent(BaseAgent):
         )
         with start_agent_span(
             self.agent_id,
-            input_value=task.objective,
+            input_value=agent_span_input(task),
             graph_node=AGENT_TO_NODE.get(self.agent_id, self.agent_id),
             attributes={"app.agent.attempt": task.attempt, Attr.GRAPH_STAGE: task.stage},
         ) as span:
             try:
+                tools, guidance, connector_records = self._resolve_tools(task)
+                if not tools:
+                    # Nothing to call: every connector this agent needs is missing or not connected for the user.
+                    result = build_agent_result(
+                        task, records=connector_records, summary="", terminated_reason=AGENT_TERMINATED_NO_TOOLS,
+                        error=None if connector_records else "No tools are available to this agent.",
+                    )
+                    record_agent_result(span, result)
+                    logger.warning(
+                        "[%s] run_skipped reason=no_tools missing_connectors=%s",
+                        label, [record.connector for record in connector_records],
+                    )
+                    return result
+                system_prompt = self._system_prompt.format(max_iterations=self._config.max_iterations)
+                if guidance:
+                    # Appended after format(): text from the servers may contain braces.
+                    system_prompt = f"{system_prompt}\n\n{guidance}"
                 runner = ReActRunner(
                     self.llm,
-                    self._tool_provider.get_tools(),
-                    system_prompt=self._system_prompt.format(max_iterations=self._config.max_iterations),
+                    tools,
+                    system_prompt=system_prompt,
                     config=self._run_config(task),
                 )
                 outcome = await runner.run(user_prompt)
@@ -122,14 +181,14 @@ class ReActAgent(BaseAgent):
 
             result = build_agent_result(
                 task,
-                records=outcome.records,
+                records=[*connector_records, *outcome.records],
                 summary=outcome.final_text,
                 terminated_reason=outcome.terminated_reason,
                 steps=outcome.steps,
                 iterations=outcome.iterations,
                 error=outcome.error,
             )
-            record_agent_result(span, result)
+            record_agent_result(span, result, tool_latency_ms=outcome.tool_latency_ms)
 
         failed = [record.tool_name for record in result.tool_calls if not record.succeeded]
         healthy = result.status in (AGENT_STATUS_OK, AGENT_STATUS_NO_DATA) and not result.error

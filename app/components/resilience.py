@@ -34,10 +34,34 @@ class ErrorKind(str, Enum):
 
 # error_kind recorded when a call was skipped because its dependency's breaker is open
 CIRCUIT_OPEN = "circuit_open"
+# error_kind recorded when a call ran past its time limit
+TIMED_OUT = "timeout"
+# error_kind recorded when a data connector (MCP server) is not connected or not enabled for the user: only the RM
+# can fix it, by connecting the connector in the Unique chat, so it is never retried and never trips a breaker
+AUTH_REQUIRED = "auth_required"
+# error_kinds that mean the dependency failed, not the request: neither a retry in this turn nor a re-plan fixes them
+TECHNICAL_ERROR_KINDS = frozenset({ErrorKind.RETRYABLE.value, TIMED_OUT, CIRCUIT_OPEN})
 
 
 class CircuitOpenError(RuntimeError):
     """A dependency failed repeatedly and is skipped until its cooldown ends."""
+
+
+class ConnectorAuthError(PermissionError):
+    """The user has not connected (or no longer has a valid session for) the connector behind a tool."""
+
+    def __init__(self, connector: str) -> None:
+        self.connector = connector
+        super().__init__(connector_not_connected_message(connector))
+
+
+def connector_not_connected_message(connector: str = "") -> str:
+    """The one wording used everywhere a connector is missing, so the RM always gets the same clear instruction.
+    Without a name (none of the agent's servers came with the event, so its name is unknown) it is generic."""
+    action = "The RM must enable it with the Connect button shown above the message box in this chat, then ask again."
+    if connector:
+        return f"The {connector} connector is not connected for this user. {action}"
+    return f"No connector was found to fetch this data: it is not enabled or not connected for this user. {action}"
 
 
 _RETRYABLE_STATUS = frozenset({408, 425, 429})
@@ -66,7 +90,8 @@ _RETRYABLE_HINTS = (
 )
 
 
-def _status_code(exc: BaseException) -> int | None:
+def status_code_of(exc: BaseException) -> int | None:
+    """The HTTP status of a failed call: from the exception's attributes or its response, else from its message."""
     for attr in ("status_code", "http_status", "status"):
         value = getattr(exc, attr, None)
         if isinstance(value, int):
@@ -85,7 +110,7 @@ def _classify_one(exc: BaseException) -> ErrorKind | None:
         return ErrorKind.RETRYABLE
     if isinstance(exc, PermissionError):
         return ErrorKind.NON_RETRYABLE
-    status = _status_code(exc)
+    status = status_code_of(exc)
     if status is not None:
         if status in _RETRYABLE_STATUS or status >= 500:
             return ErrorKind.RETRYABLE

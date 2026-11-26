@@ -11,7 +11,7 @@ from app.components.llm_call_context import llm_call
 from app.components.structured_output import StructuredOutputError, invoke_structured
 from app.config import settings
 from app.graph.state import GraphState
-from app.observability import Attr, record_current_failure, set_current_attributes
+from app.observability import Attr, record_current_failure, record_current_retry, set_current_attributes
 from app.prompts.orchestrator.registry import get_orchestrator_prompt
 from app.schemas.orchestrator import OrchestratorDecision
 from app.utils.logger import logger, preview
@@ -39,6 +39,7 @@ class OrchestratorAgent(BaseAgent):
                     label=f"orchestrator.{phase}",
                     max_attempts=settings.AGENT_STRUCTURED_OUTPUT_ATTEMPTS,
                     post_validate=lambda decision: validate_for_phase(decision, state, phase),
+                    on_retry=record_current_retry,  # why a reply was rejected, as an event on node.orchestrator
                 )
         except StructuredOutputError as exc:
             # Invalid output even after repair and reprompt. An unreachable LLM still raises: that is an outage,

@@ -3,14 +3,18 @@
 Span names are "<category>.<name>", lowercase with underscores:
     query                      root span of one user query (always a new trace: one trace per query)
     http.<route>               an inbound HTTP request
-    step.<name>                an internal step outside the graph, e.g. step.load_history
+    step.<name>                an internal step outside the graph, e.g. step.load_history, step.map_reduce_evidence
     node.<graph_node>          one step of the workflow graph, e.g. node.sufficiency_check
     agent.<agent>              one sub-agent run, e.g. agent.portfolio
     tool.<tool>                one tool / MCP / external-agent call, e.g. tool.get_portfolio_summary
-    llm.<caller>               one model call, named after its caller, e.g. llm.orchestrator.routing
+    llm.<caller>               one model call, named after its caller, e.g. llm.orchestrator.decision
 
 Span kinds are the OpenInference kinds Arize AX understands (LLM, TOOL, AGENT, CHAIN, ...).
 Custom attributes live under "app." so they never collide with OpenInference or OpenTelemetry keys.
+
+Token totals over many LLM calls are "<prefix>.llm_call_count" and "<prefix>.token_count.prompt / .completion /
+.total / .estimated" (usage.py): app.query.* on the query span, app.map_reduce.* on a map-reduce step. They are
+custom keys on purpose: OpenInference llm.token_count.* on a parent span would be counted twice next to its LLM spans.
 """
 
 from __future__ import annotations
@@ -67,6 +71,8 @@ class Attr:
     CORRELATION_ID = "app.correlation_id"
     SESSION_ID = SpanAttributes.SESSION_ID
     USER_ID = SpanAttributes.USER_ID
+    USER_NAME = "app.user.name"
+    USER_EMAIL = "app.user.email"
     METADATA = SpanAttributes.METADATA
 
     # Workflow position. Arize AX builds the agent graph from the OpenInference graph.node.* keys and agent.name.
@@ -124,6 +130,8 @@ class LogField:
     CORRELATION_ID = "correlation_id"
     SESSION_ID = "session_id"
     USER_ID = "user_id"
+    USER_NAME = "user_name"
+    USER_EMAIL = "user_email"
     TRACE_ID = "trace_id"
     SPAN_ID = "span_id"
 

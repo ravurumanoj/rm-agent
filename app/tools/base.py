@@ -1,13 +1,11 @@
-"""Shared building blocks for tool providers and the placeholder implementations."""
+"""Shared building blocks for tool providers, and deterministic placeholder text (used by the test fakes)."""
 
 from __future__ import annotations
 
 import hashlib
 from typing import Any, Protocol
 
-from langchain_core.tools import BaseTool
-
-from app.components.react.models import SourceItem, ToolOutput
+from app.components.react.models import ToolOutput
 
 _WORDS = (
     "client", "portfolio", "allocation", "review", "update", "summary", "quarter", "equity", "fixed", "income",
@@ -17,9 +15,12 @@ _WORDS = (
 
 
 class ToolProvider(Protocol):
-    """Supplies the tools a ReAct sub-agent may call. Swap the implementation to go live."""
+    """Supplies a ReAct sub-agent's tools for one task (app/tools/mcp/provider.py: McpToolProvider).
 
-    def get_tools(self) -> list[BaseTool]: ...
+    resolve(task) returns the tools, the tool guidance for the system prompt and the connectors that are missing
+    or not connected (ResolvedTools)."""
+
+    def resolve(self, task: Any) -> Any: ...
 
 
 class ExternalAgentClient(Protocol):
@@ -39,14 +40,3 @@ def dummy_text(seed: str, *, min_len: int = 100, max_len: int = 200) -> str:
         cursor = cursor // 7 + len(words)
     text = " ".join(words).capitalize()
     return text[: target - 1] + "."
-
-
-def dummy_tool_output(seed: str, *, source_prefix: str, title: str) -> dict:
-    """Build a placeholder ToolOutput payload (as a dict) with one source."""
-    content = dummy_text(seed)
-    source_id = f"{source_prefix}-{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:8]}"
-    output = ToolOutput(
-        content=content,
-        sources=[SourceItem(source_id=source_id, title=title, uri=f"placeholder://{source_id}", snippet=content[:120])],
-    )
-    return output.model_dump()

@@ -1,0 +1,149 @@
+"""The tools one ReAct agent gets for a run: every tool of the MCP servers configured for it.
+
+Which servers an agent uses is configuration: MCP_<AGENT>_SERVER_IDS (app/config.py or the environment), a
+comma-separated list of Unique MCP server ids. Per run (tools depend on the turn, so nothing is cached):
+1. the servers Unique sent on the event (carried by the task from the graph state) are filtered to the agent's ids;
+2. every tool of those servers is offered as is: its name, description and input schema. The model's arguments
+   are sent unchanged; the server validates them and applies its own defaults;
+3. a call the server rejects (wrong or missing value, wrong type) is logged as a warning and returned to the model
+   with the server's message and the tool's schema, so it can correct the call;
+4. a configured server that is not on the event (not enabled / not connected), or an empty id list, is reported as
+   a missing connector: the RM is told no connector was found and to enable it;
+5. the servers' own prompts form the agent's <tool_guidance> block.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from langchain_core.tools import BaseTool, StructuredTool
+
+from app.config import settings
+from app.schemas.agent_io import AgentTask
+from app.tools.mcp.catalog import CatalogServer, CatalogTool, parse_catalog
+from app.tools.mcp.results import to_tool_output
+from app.tools.mcp.transport import McpTransport, UniqueMcpTransport
+from app.utils.logger import logger, preview
+
+_NAME_CHARS = re.compile(r"[^A-Za-z0-9_-]")
+_MAX_NAME = 64  # function-name limit of the model APIs
+_MAX_ERROR_CHARS = 1500
+
+
+class ToolRejectedError(ValueError):
+    """The server answered the call with an error (isError). Non-retryable: the model may correct its arguments."""
+
+
+@dataclass
+class ResolvedTools:
+    tools: list[BaseTool] = field(default_factory=list)
+    # Connectors the RM must enable: a server's name when Unique sent it without tools, "" when none was found.
+    missing_connectors: list[str] = field(default_factory=list)
+    guidance: str = ""
+
+
+def agent_server_ids(agent_id: str) -> list[str]:
+    """MCP_<AGENT>_SERVER_IDS from app/config.py, or from the environment when config.py predates the setting."""
+    name = f"MCP_{agent_id.upper()}_SERVER_IDS"
+    value = getattr(settings, name, None)
+    if value is None:
+        value = os.getenv(name, "")
+    items = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def _neutralize(text: str) -> str:
+    """Light guard on text the MCP server supplies: it cannot open or close our prompt blocks."""
+    from app.agents.orchestrator.context import neutralize_delimiters  # late import: the agents import the tools
+
+    return neutralize_delimiters(text or "").strip()
+
+
+def _build_tool(server: CatalogServer, tool: CatalogTool, transport: McpTransport) -> BaseTool:
+    connector = server.name
+
+    async def _run(**arguments: Any) -> dict[str, Any]:
+        result = await transport.call(name=tool.name, arguments=arguments, connector=connector)
+        if result.is_error:
+            logger.warning(
+                "[MCP] tool_error connector=%s tool=%s args=%s error=%s", connector, tool.name, preview(arguments),
+                preview(result.text),
+            )
+            raise ToolRejectedError(f"{connector or 'The server'} returned an error: {result.text[:_MAX_ERROR_CHARS]}")
+        output = to_tool_output(
+            result, connector=connector, tool_name=tool.name, arguments=arguments,
+            reference_mapping=tool.reference_mapping,
+        )
+        output.content = _neutralize(output.content)
+        return output.model_dump()
+
+    return StructuredTool(
+        name=_NAME_CHARS.sub("_", tool.name)[:_MAX_NAME],
+        description=(f"[{connector}] " if connector else "") + (_neutralize(tool.description) or tool.name),
+        args_schema=tool.input_schema or {"type": "object", "properties": {}},
+        coroutine=_run,
+        # Read by the tool executor: one circuit breaker per server, and the connector name for a not-connected error.
+        metadata={"connector": connector, "breaker_key": f"mcp:{server.id}"},
+    )
+
+
+class McpToolProvider:
+    """Tool provider of one ReAct agent, backed by the MCP servers configured for it."""
+
+    def __init__(
+        self, agent_id: str, *, server_ids: list[str] | None = None, transport: McpTransport | None = None
+    ) -> None:
+        self.agent_id = agent_id
+        self._server_ids = server_ids
+        self._transport = transport
+
+    def resolve(self, task: AgentTask | None = None) -> ResolvedTools:
+        server_ids = self._server_ids if self._server_ids is not None else agent_server_ids(self.agent_id)
+        transport = self._transport or UniqueMcpTransport()
+        catalog = parse_catalog(task.mcp_servers if task else [])
+        servers = [server for server in catalog if server.id in server_ids]
+        resolved = ResolvedTools()
+        guidance: list[str] = []
+        names: set[str] = set()
+
+        for server in servers:
+            if not server.tools:  # on the event but no tool enabled: the RM has to enable / connect it
+                resolved.missing_connectors.append(server.name)
+                continue
+            for tool in server.tools:
+                built = _build_tool(server, tool, transport)
+                if built.name in names:
+                    logger.warning("[MCP] duplicate_tool_skipped server=%s tool=%s", server.id, tool.name)
+                    continue
+                names.add(built.name)
+                resolved.tools.append(built)
+            notes = [_neutralize(server.system_prompt)] + [
+                f"{tool.name}: {text}"
+                for tool in server.tools
+                for text in (_neutralize(tool.system_prompt), _neutralize(tool.tool_format_information))
+                if text
+            ]
+            notes = [note for note in notes if note]
+            if notes:
+                guidance += [f"{server.name or server.id} tools:", *(f"- {note}" for note in notes)]
+
+        found = {server.id for server in servers}
+        if not server_ids or any(server_id not in found for server_id in server_ids):
+            resolved.missing_connectors.append("")  # its name is unknown: it never came with the event
+        if resolved.missing_connectors:
+            guidance.append(
+                "Some of this agent's data connectors are not available in this run, so their data cannot be "
+                'retrieved. List that data under "Not found:" and say that its connector is not connected.'
+            )
+        if guidance:
+            resolved.guidance = "<tool_guidance>\n" + "\n".join(guidance) + "\n</tool_guidance>"
+
+        logger.info(
+            "[MCP] tools_resolved agent=%s configured_servers=%s found_servers=%s tools=%s missing_connectors=%s",
+            self.agent_id, server_ids, sorted(found), [tool.name for tool in resolved.tools],
+            resolved.missing_connectors,
+        )
+        return resolved

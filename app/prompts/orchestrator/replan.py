@@ -21,8 +21,9 @@ Rules:
 the sufficiency report shows they were wrong. Leave conversation_summary empty; the earlier one is kept.
 - Include only the agents named in the re-fetch instructions (any other agent is rejected). Agents that already \
 returned adequate data must not run again; their findings are passed along automatically.
-- For each step, write an objective that targets exactly the missing information, and copy the guidance from the \
-re-fetch instruction into extra_instruction.
+- For each step, build the objective from the re-fetch instruction, which gives the corrected objective: make it \
+complete and standalone, aimed at exactly the missing information, and say what result is expected. Copy the \
+instruction into extra_instruction.
 - Do not repeat an approach that already failed: use different tools, narrower or broader scope, or different \
 wording than the previous attempt.
 - An agent that runs again replaces its earlier result. For "admin", restate the full question and name what \

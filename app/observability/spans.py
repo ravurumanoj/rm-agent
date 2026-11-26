@@ -11,10 +11,13 @@
 
 Spans are always real objects (no-ops when tracing is off), so callers never check for None. An exception or a
 cancellation (e.g. a timeout) that escapes a span marks it as failed automatically; use record_failure for failures
-that are handled, so the span says where and why it failed.
+that are handled, so the span says where and why it failed. A span that ends without a failure gets the OK status.
 
 Spans opened with graph_node are nodes of the agent graph Arize AX draws (OpenInference graph.node.id / parent_id):
 the parent is the nearest enclosing graph node, and app.graph.step numbers the nodes of a query in start order.
+Each span is its own node: graph.node.name is the graph_node given, graph.node.id is that name the first time in a
+query and name#2, name#3, ... after that. Arize AX merges spans that share an id, so parallel calls of one tool (one
+per portfolio) or an agent re-run on a replan would otherwise show as one node with their latencies added up.
 """
 
 from __future__ import annotations
@@ -23,32 +26,45 @@ import asyncio
 import itertools
 import json
 import logging
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
-from typing import Any, Iterator, Mapping
+from typing import Any, Mapping
 
 from openinference.instrumentation import get_input_attributes, get_output_attributes
-from openinference.semconv.trace import SpanAttributes
+from openinference.semconv.trace import OpenInferenceMimeTypeValues, SpanAttributes, ToolAttributes
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace import Span, Status, StatusCode
 
+from app.observability.content import capture_content, content_value, is_query_span, mark_query_span, reset_query_span
 from app.observability.conventions import Attr, SpanKind, SpanName
-from app.observability.setup import get_config, get_tracer
+from app.observability.setup import get_tracer
+from app.observability.usage import track_token_usage
 
 log = logging.getLogger(__name__)
 
 _PRIMITIVES = (str, bool, int, float)
 _MAX_HTTP_BODY_CHARS = 2000
+_QUERY_TOTALS_PREFIX = "app.query"  # the root's token totals: app.query.token_count.*, app.query.llm_call_count
 
 
 @dataclass(frozen=True)
 class _GraphPosition:
-    """The nearest enclosing graph node and the step counter of the current query."""
+    """The nearest enclosing graph node (its unique id), and the step counter and node ids of the current query."""
 
     node: str = ""
     steps: Iterator[int] | None = None
+    seen: dict[str, int] | None = None  # graph node name -> how many spans of this query used it so far
+
+
+def _unique_node_id(name: str, seen: dict[str, int] | None) -> str:
+    """graph.node.id of a new span: the name the first time in a query, then name#2, name#3, ..."""
+    if seen is None:  # outside a query (no root span): nothing to tell apart
+        return name
+    seen[name] = seen.get(name, 0) + 1
+    return name if seen[name] == 1 else f"{name}#{seen[name]}"
 
 
 _graph_position: ContextVar[_GraphPosition] = ContextVar("observability_graph_position", default=_GraphPosition())
@@ -72,10 +88,6 @@ def set_current_attributes(attributes: Mapping[str, Any]) -> None:
     set_attributes(trace.get_current_span(), attributes)
 
 
-def capture_content() -> bool:
-    return get_config().capture_content
-
-
 @contextmanager
 def start_span(
     name: str,
@@ -85,50 +97,70 @@ def start_span(
     input_value: Any = None,
     graph_node: str | None = None,
     new_trace: bool = False,
-) -> Iterator[Span]:
+) -> Generator[Span]:
     """A timed span, nested under the current one; new_trace makes it the root of a new trace instead.
 
-    input_value is recorded only when content capture is on. graph_node makes the span a node of the agent graph.
+    input_value is recorded as the content mode allows (content.py): new_trace is the query's own span, the only
+    one "partial" records. graph_node makes the span a node of the agent graph.
     """
-    position = _GraphPosition(steps=itertools.count()) if new_trace else _graph_position.get()
+    position = _GraphPosition(steps=itertools.count(), seen={}) if new_trace else _graph_position.get()
     # Failures are recorded below rather than by OpenTelemetry, so they read well and cancellations count too.
     with get_tracer().start_as_current_span(
         name, context=Context() if new_trace else None, record_exception=False, set_status_on_exception=False
     ) as span:
         set_attributes(span, {SpanAttributes.OPENINFERENCE_SPAN_KIND: kind, **(attributes or {})})
-        if input_value is not None and capture_content():
-            set_attributes(span, get_input_attributes(input_value))
+        value = content_value(input_value, query_level=new_trace)
+        if value is not None:
+            set_attributes(span, get_input_attributes(value, mime_type=_mime_type(value)))
         if graph_node:
+            node_id = _unique_node_id(graph_node, position.seen)
             set_attributes(
                 span,
                 {
-                    Attr.GRAPH_NODE_ID: graph_node,
+                    Attr.GRAPH_NODE_ID: node_id,
                     Attr.GRAPH_NODE_NAME: graph_node,
                     Attr.GRAPH_NODE_PARENT_ID: position.node or None,
                     Attr.GRAPH_STEP: next(position.steps) if position.steps is not None else None,
                 },
             )
-            position = replace(position, node=graph_node)
+            position = replace(position, node=node_id)  # children point at this exact span, not a namesake
         token = _graph_position.set(position)
+        # The query's own span, so the content mode can record its output ("partial") while skipping what is inside.
+        content_token = mark_query_span(span) if new_trace else None
         try:
             yield span
         except (Exception, asyncio.CancelledError) as exc:
             if not _has_failed(span):  # keep a failure the code already explained with record_failure
                 record_failure(span, exc)
             raise
+        else:
+            if not _has_failed(span):  # a handled failure (record_failure) keeps its ERROR status
+                span.set_status(Status(StatusCode.OK))
         finally:
             _reset(_graph_position, token)
+            if content_token is not None:
+                reset_query_span(content_token)
 
 
-def start_trace(name: str = SpanName.QUERY, *, input_value: Any = None, attributes: Mapping[str, Any] | None = None):
+@contextmanager
+def start_trace(
+    name: str = SpanName.QUERY, *, input_value: Any = None, attributes: Mapping[str, Any] | None = None
+) -> Generator[Span]:
     """The root span of one query, always the root of a new trace even when a span is current (e.g. the HTTP request
     span a background task inherits), so the trace's latency, input and output are the query's own.
 
-    It is also the root node of the agent graph. Bind query_context first, so it carries session.id and user.id.
+    It is the span the "partial" content mode records the query's input and output on, the one level that mode
+    exposes. It is also the root node of the agent graph, and it carries the query's token totals over all its LLM calls
+    (app.query.token_count.prompt / .completion / .total, app.query.llm_call_count), also when the query fails.
+    Bind query_context first, so it carries session.id and user.id.
     """
-    return start_span(
+    with start_span(
         name, kind=SpanKind.CHAIN, attributes=attributes, input_value=input_value, graph_node=name, new_trace=True
-    )
+    ) as span, track_token_usage() as usage:
+        try:
+            yield span
+        finally:
+            set_attributes(span, usage.attributes(_QUERY_TOTALS_PREFIX))
 
 
 def start_agent_span(
@@ -148,25 +180,70 @@ def start_agent_span(
     )
 
 
-def start_tool_span(tool: str, arguments: Mapping[str, Any] | None = None, *, attributes: Mapping[str, Any] | None = None):
-    """A TOOL span, a node of the agent graph under the calling agent; the arguments are its input
-    (OpenInference tool.name / input.value)."""
+def start_tool_span(
+    tool: str,
+    arguments: Mapping[str, Any] | None = None,
+    definition: Mapping[str, Any] | None = None,
+    call_id: str | None = None,
+    *,
+    attributes: Mapping[str, Any] | None = None,
+):
+    """A TOOL span, a node of the agent graph under the calling agent, with the keys the Arize AX tool view reads:
+    tool.name; tool.description and tool.json_schema from definition (the tool in the OpenAI tool format, when known);
+    tool.id, the model's tool_call id, which links the span to the LLM call that asked for it; and the arguments
+    as tool.parameters and as input.value (JSON). The definition is static, not client data, so it is recorded in
+    every content mode; the arguments as the mode allows (content.py)."""
+    arguments = dict(arguments or {})
+    function = (definition or {}).get("function") or {}
     return start_span(
         SpanName.tool(tool),
         kind=SpanKind.TOOL,
-        attributes={"tool.name": tool, **(attributes or {})},
-        input_value=json.dumps(dict(arguments or {}), default=str),
+        attributes={
+            SpanAttributes.TOOL_NAME: tool,
+            SpanAttributes.TOOL_DESCRIPTION: function.get("description") or None,
+            ToolAttributes.TOOL_JSON_SCHEMA: dict(definition) if definition else None,
+            SpanAttributes.TOOL_ID: call_id or None,
+            SpanAttributes.TOOL_PARAMETERS: content_value(arguments),
+            **(attributes or {}),
+        },
+        input_value=arguments,  # a dict, so input.mime_type is application/json
         graph_node=tool,
     )
 
 
-def record_output(span: Span, output: Any) -> None:
-    if output is None or not capture_content():
+def record_output(span: Span, output: Any, *, readable: bool = False) -> None:
+    """The span's output, as the content mode allows (content.py). readable=True records a dict, list or model as
+    indented, YAML-like text instead of JSON, so long multi-line texts inside it keep their line breaks.
+    output.mime_type is application/json for a dict, a list or a text that is JSON (e.g. a tool result), as Arize AX
+    expects; the same holds for a span's input."""
+    query_level = is_query_span(span)
+    if output is None or not capture_content(query_level=query_level):
         return
     try:
-        set_attributes(span, get_output_attributes(output))
+        value = content_value(_readable_text(output) if readable else output, query_level=query_level)
+        if value is None:
+            return
+        set_attributes(span, get_output_attributes(value, mime_type=_mime_type(value)))
     except Exception:  # tracing must never fail the work it describes
         log.warning("[OBS] output_not_recorded span=%s", getattr(span, "name", "-"), exc_info=True)
+
+
+def _mime_type(value: Any) -> OpenInferenceMimeTypeValues | None:
+    """application/json for a text that is JSON; None lets OpenInference infer it (JSON for a dict or a list, plain
+    text otherwise)."""
+    return OpenInferenceMimeTypeValues.JSON if isinstance(value, str) and _is_json_text(value) else None
+
+
+def _is_json_text(text: str) -> bool:
+    """A JSON object or array written as text."""
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "{[":
+        return False
+    try:
+        json.loads(stripped)
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 def record_tool_result(
@@ -205,8 +282,9 @@ def record_failure(
 
     Records the ERROR status "<where>: <what>", an exception event (with the stack trace when an exception is given),
     error.type, app.error.kind / app.error.where, the HTTP status and body an exception carries, and the message as
-    the span's output when it has none. Keep client data out of `where`: status and events are recorded even when
-    content capture is off. Never raises: it runs inside error handlers, where it must not replace the failure.
+    the span's output when it has none. Keep client data out of `where`: the status, the message and the events are
+    recorded in every content mode, only the response body follows the mode (content.py). Never raises: it runs
+    inside error handlers, where it must not replace the failure.
     """
     try:
         exc = error if isinstance(error, BaseException) else None
@@ -226,7 +304,7 @@ def record_failure(
                 Attr.ERROR_KIND: kind,
                 Attr.ERROR_WHERE: where or None,
                 Attr.ERROR_HTTP_STATUS: http_status,
-                Attr.ERROR_HTTP_BODY: http_body if capture_content() else None,
+                Attr.ERROR_HTTP_BODY: content_value(http_body, query_level=is_query_span(span)),
                 **(attributes or {}),
             },
         )
@@ -241,17 +319,26 @@ def record_current_failure(error: BaseException | str, *, where: str = "", kind:
     record_failure(trace.get_current_span(), error, where=where, kind=kind)
 
 
-def record_retry(span: Span, attempt: int, error: BaseException, delay: float) -> None:
-    """One failed attempt that is retried, as a span event: which attempt, why it failed, the wait before the next."""
-    span.add_event(
-        "retry",
-        {
+def record_retry(span: Span, attempt: int, error: BaseException, delay: float | None = None) -> None:
+    """One failed attempt that is retried, as a span event: which attempt, why it failed (with the HTTP status when
+    the error carries one) and the wait before the next. Never raises: it runs inside retry loops."""
+    try:
+        http_status, _ = _http_details(error)
+        details = {
             "app.retry.attempt": attempt,
-            "app.retry.delay_seconds": round(delay, 2),
+            "app.retry.delay_seconds": round(delay, 2) if delay is not None else None,
             Attr.ERROR_TYPE: type(error).__name__,
+            Attr.ERROR_HTTP_STATUS: http_status,
             "exception.message": _describe(error)[:500],
-        },
-    )
+        }
+        span.add_event("retry", {key: value for key, value in details.items() if value is not None})
+    except Exception:
+        log.warning("[OBS] retry_not_recorded span=%s", getattr(span, "name", "-"), exc_info=True)
+
+
+def record_current_retry(attempt: int, error: BaseException, delay: float | None = None) -> None:
+    """record_retry on the span that is current right now (e.g. a tool call's span, from code that does not hold it)."""
+    record_retry(trace.get_current_span(), attempt, error, delay)
 
 
 def record_error(span: Span, exc: BaseException, *, kind: str | None = None, where: str = "") -> None:
@@ -265,13 +352,72 @@ def mark_error(span: Span, description: str) -> None:
 
 
 def _describe(error: BaseException | str) -> str:
-    """"<Type>: <message>", with a readable fallback when there is no message (e.g. TimeoutError())."""
+    """"<Type>: <message>", with a readable fallback when there is no message (e.g. TimeoutError()).
+
+    A pydantic ValidationError is listed as field: problem only, without the rejected input values (which can hold
+    client data from a model reply).
+    """
     if isinstance(error, str):
         return error.strip() or "failed without details"
     if isinstance(error, asyncio.CancelledError):
         return "CancelledError: stopped before it finished (timeout, client disconnect or shutdown)"
+    if type(error).__name__ == "ValidationError" and callable(getattr(error, "errors", None)):
+        try:
+            problems = error.errors()
+            listed = "; ".join(
+                f"{'.'.join(str(part) for part in problem.get('loc', ())) or 'value'}: {problem.get('msg', '')}"
+                for problem in problems[:5]
+            )
+            return f"ValidationError: {len(problems)} invalid field(s): {listed}"
+        except Exception:
+            pass
     text = str(error).strip() or ("timed out" if isinstance(error, TimeoutError) else "no error message")
     return f"{type(error).__name__}: {text}"
+
+
+def _readable_text(value: Any) -> str:
+    """A dict, list or model as indented, YAML-like text: multi-line strings keep their line breaks (JSON would escape
+    them onto one long line), nested values are indented."""
+    return "\n".join(_readable_lines(value, ""))
+
+
+def _readable_lines(value: Any, indent: str) -> Iterator[str]:
+    value = _plain(value)
+    if isinstance(value, Mapping):
+        entries = [(f"{key}:", item) for key, item in value.items()]
+    elif isinstance(value, (list, tuple)):
+        entries = [("-", item) for item in value]
+    else:
+        for line in str(value).splitlines() or [""]:
+            yield f"{indent}{line}"
+        return
+    for label, item in entries:
+        item = _plain(item)
+        if _is_inline(item):
+            yield f"{indent}{label} {item if isinstance(item, str) else json.dumps(item, default=str, ensure_ascii=False)}"
+        else:
+            yield f"{indent}{label}"
+            yield from _readable_lines(item, indent + "  ")
+
+
+def _plain(value: Any) -> Any:
+    """A pydantic model as its JSON-compatible dict; anything else unchanged."""
+    dump = getattr(value, "model_dump", None)
+    return dump(mode="json") if callable(dump) and not isinstance(value, type) else value
+
+
+def _is_inline(value: Any) -> bool:
+    """Short enough for one line: a scalar, a one-line string, an empty container or a list of such scalars."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return True
+    if isinstance(value, str):
+        return "\n" not in value
+    if isinstance(value, (Mapping, list, tuple)) and not value:
+        return True
+    return isinstance(value, (list, tuple)) and all(
+        item is None or isinstance(item, (bool, int, float)) or (isinstance(item, str) and "\n" not in item)
+        for item in value
+    )
 
 
 def _http_details(exc: BaseException | None) -> tuple[int | None, str | None]:

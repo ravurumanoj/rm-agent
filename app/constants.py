@@ -1,5 +1,8 @@
 # Route/response constants shared across the app.
 
+import re
+
+
 DOCS_URL = "/docs"
 REDOC_URL = "/redoc"
 OPENAPI_URL = "/openapi.json"
@@ -32,6 +35,9 @@ AGENT_STATUS_ERROR = "error"
 
 # Why an agent loop ended (ReAct reasons live in app/components/react/models.py)
 AGENT_TERMINATED_SINGLE_CALL = "single_call"
+AGENT_TERMINATED_TIMEOUT = "timeout"  # the agent's node ran past its time limit
+# The agent had no tool to call: every connector it relies on is missing or not connected for the user.
+AGENT_TERMINATED_NO_TOOLS = "no_tools"
 ADMIN_EXTERNAL_TOOL_NAME = "administrative_knowledge_agent"
 # Tool text can point at one of its sources with this token; the output reducer swaps it for the [sourceN] marker.
 SOURCE_REF_TOKEN = "[[ref:{source_id}]]"
@@ -77,6 +83,23 @@ NODE_STAGE_JOIN = "stage_join"
 NODE_REDUCE_OUTPUTS = "reduce_outputs"
 NODE_SUFFICIENCY = "sufficiency_check"
 NODE_FINAL_AGENT = "final_agent"
+# Only built into the graph when PARALLEL_SUFFICIENCY_AND_FINAL is on (see below).
+NODE_FINAL_DRAFT = "final_draft"
+NODE_RELEASE_GATE = "release_gate"
+
+# Run the sufficiency check and the final answer at the same time instead of one after the other.
+#
+# False (default) is the sequential pipeline: reduce_outputs -> sufficiency_check -> final_agent. The answer is
+# written only after the check, so the check's findings (grounding issues, conflicts, guardrail issues, data
+# gaps) always shape what the answer may say.
+#
+# True runs reduce_outputs -> {sufficiency_check, final_draft} -> release_gate. The draft is written from the
+# evidence alone, without the check's findings, and the gate decides what happens to it: a verdict that loops
+# back (replan / ask_human) discards it and the turn takes the normal route through the orchestrator; any other
+# verdict releases it as the answer. This trades the check's influence over the wording for the check's latency,
+# and the findings are still recorded in the audit row (app/services/query_audit.py), so the exposure stays
+# measurable. Turn it on only with that trade understood.
+PARALLEL_SUFFICIENCY_AND_FINAL = False
 
 AGENT_TO_NODE = {
     AGENT_PORTFOLIO: NODE_PORTFOLIO_AGENT,
@@ -86,9 +109,13 @@ AGENT_TO_NODE = {
 
 # Nodes shown as steps in the Unique chat UI; other nodes stay internal. Each step names who is working; when the
 # node finishes, the step text is replaced by what it did (see describe_* in app/graph/nodes).
-STEP_ORCHESTRATOR_NAME = "Orchestrator"
-STEP_SUFFICIENCY_NAME = "Sufficiency Check"
-STEP_FINAL_AGENT_NAME = "Final Generation"
+# The RM reads these, so they are written as plain progress, not as system names. A step opens with what is
+# being done and is replaced, when the node finishes, by what it found (see describe_* in app/graph/nodes and
+# the shared wording in app/graph/step_text.py).
+STEP_ORCHESTRATOR_NAME = "Reading your question and deciding what to do"
+STEP_EVIDENCE_NAME = "Going through everything that came back"
+STEP_SUFFICIENCY_NAME = "Checking the answer covers your question"
+STEP_FINAL_AGENT_NAME = "Writing your response"
 
 
 def agent_step_name(agent: str) -> str:
@@ -97,12 +124,17 @@ def agent_step_name(agent: str) -> str:
 
 
 STEP_LABELS = {
-    NODE_ORCHESTRATOR: f"{STEP_ORCHESTRATOR_NAME}: understanding your request",
-    NODE_PORTFOLIO_AGENT: f"{agent_step_name(AGENT_PORTFOLIO)}: retrieving portfolio data",
-    NODE_CLIENT_INTERACTION_AGENT: f"{agent_step_name(AGENT_CLIENT_INTERACTION)}: retrieving client interactions",
-    NODE_ADMIN_AGENT: f"{agent_step_name(AGENT_ADMIN)}: triggered to search internal policies and procedures",
-    NODE_SUFFICIENCY: f"{STEP_SUFFICIENCY_NAME}: verifying the evidence",
-    NODE_FINAL_AGENT: f"{STEP_FINAL_AGENT_NAME}: writing the response",
+    NODE_ORCHESTRATOR: STEP_ORCHESTRATOR_NAME,
+    NODE_PORTFOLIO_AGENT: f"{agent_step_name(AGENT_PORTFOLIO)}: looking up portfolio data",
+    NODE_CLIENT_INTERACTION_AGENT: f"{agent_step_name(AGENT_CLIENT_INTERACTION)}: looking up meetings, calls and emails",
+    NODE_ADMIN_AGENT: f"{agent_step_name(AGENT_ADMIN)}: searching the firm's policies and procedures",
+    NODE_REDUCE_OUTPUTS: STEP_EVIDENCE_NAME,
+    NODE_SUFFICIENCY: STEP_SUFFICIENCY_NAME,
+    NODE_FINAL_AGENT: STEP_FINAL_AGENT_NAME,
+    # Running in parallel, the draft is written while the check's step is still showing, and the gate is what
+    # decides whether it becomes the answer: the gate carries the step, so the RM is never told the response is
+    # ready for a draft that is about to be discarded. final_draft itself shows no step (it is not in this map).
+    NODE_RELEASE_GATE: STEP_FINAL_AGENT_NAME,
 }
 
 # How a turn ended
@@ -111,11 +143,14 @@ OUTCOME_GREETING = "greeting"
 OUTCOME_DECLINED = "declined"
 OUTCOME_CLARIFICATION = "clarification"
 OUTCOME_DEGRADED = "degraded"  # the final answer could not be generated; a safe disclaimer was sent
+# The turn ran out of time, so the answer was written from the evidence gathered up to that point and says
+# which lookups never finished (app/graph/salvage.py).
+OUTCOME_TIMEOUT_PARTIAL = "timeout_partial"
 
 # Fixed replies, used only when the LLM could not produce a valid one (graceful degradation, never invented facts).
 FALLBACK_CLARIFICATION_QUESTION = (
-    "I couldn't work out exactly what you need. Could you rephrase your request"
-    "portfolio or account IDs?"
+    "Sorry, I couldn't work out exactly what you need. Could you rephrase your request and include the client "
+    "and the portfolio or account IDs it concerns?"
 )
 FALLBACK_FINAL_ANSWER = (
     "I couldn't put together a reliable answer right now, so I'm not showing partial or unverified figures. "
@@ -125,8 +160,19 @@ FALLBACK_TURN_FAILURE = (
     "Sorry, I couldn't complete your request right now because a service I depend on is unavailable. "
     "Please try again in a few minutes."
 )
+# The reply when the RM pressed Stop; the timeout reply is built in app/graph/step_text.py (it lists what was cut).
+FALLBACK_TURN_CANCELLED = "You stopped this request, so I didn't finish the answer. Ask again whenever you're ready."
 
 GRAPH_RECURSION_LIMIT = 60
+
+# A turn that runs out of time answers from what it managed to gather instead of only saying it timed out: the
+# final agent is given the evidence collected so far and writes the answer it supports, stating which lookups
+# never finished. Switch it off to go back to the plain timeout reply (app/graph/step_text.py: timeout_reply).
+TURN_TIMEOUT_SALVAGE_ENABLED = True
+# Seconds held back from TURN_TIMEOUT_SECONDS for that answer, so writing it is inside the turn's own limit and
+# not on top of it. The graph therefore gets TURN_TIMEOUT_SECONDS minus this. Only held back while the salvage
+# is switched on; off, the graph gets the whole limit, exactly as before.
+TURN_SALVAGE_RESERVE_SECONDS = 45.0
 
 # ---------------------------------------------------------------------------
 # Limits (env-tunable counterparts live in app/config.py)
@@ -152,3 +198,89 @@ SSE_RESPONSE_HEADERS = {
 }
 
 CORRELATION_ID_HEADER = "X-Correlation-ID"
+
+# ---------------------------------------------------------------------------
+# Client contact mappings (account id -> client email), private to one RM
+# ---------------------------------------------------------------------------
+# Shape check only, shared by the schema, the contact service and the mailbox tool. The check that actually
+# protects a mailbox is that the address appears verbatim in the RM's message (app/services/contacts.py).
+EMAIL_PATTERN = re.compile(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+")
+
+# What the RM wants done with a mapping they typed. "add" is also the default for anything ambiguous
+# ("use x@y.com for 1111"), because an add that collides with a stored address asks the RM rather than guessing.
+CONTACT_INTENT_ADD = "add"
+CONTACT_INTENT_UPDATE = "update"
+CONTACT_INTENT_DELETE = "delete"
+CONTACT_INTENTS = (CONTACT_INTENT_ADD, CONTACT_INTENT_UPDATE, CONTACT_INTENT_DELETE)
+
+# ---------------------------------------------------------------------------
+# Compliance audit trail (table query_audit)
+# ---------------------------------------------------------------------------
+# What the sufficiency check flagged, as reportable categories rather than free text. Counting flags tells you
+# that something was caught; naming the kind is what makes it alertable.
+GUARDRAIL_ADVICE = "advice"  # advice or a recommendation the assistant must not give
+GUARDRAIL_COMPLIANCE_DECISION = "compliance_decision"  # a compliance or suitability judgement
+GUARDRAIL_EXCLUDED_CHANNEL = "excluded_channel"  # chat or in-person meetings, which are out of scope
+GUARDRAIL_NON_ENTITLED = "non_entitled"  # records outside the RM's entitlement or the request's scope
+GUARDRAIL_OUTSIDE_INFORMATION = "outside_information"  # anything not grounded in the retrieved evidence
+GUARDRAIL_UNLABELLED_CALCULATION = "unlabelled_calculation"  # a derived figure presented as retrieved
+GUARDRAIL_CATEGORIES = (
+    GUARDRAIL_ADVICE,
+    GUARDRAIL_COMPLIANCE_DECISION,
+    GUARDRAIL_EXCLUDED_CHANNEL,
+    GUARDRAIL_NON_ENTITLED,
+    GUARDRAIL_OUTSIDE_INFORMATION,
+    GUARDRAIL_UNLABELLED_CALCULATION,
+)
+
+# Where the turn came in. Separates real RM traffic from the test endpoints in the audit trail.
+ENTRYPOINT_WEBHOOK = "webhook"
+ENTRYPOINT_AGENT_CHAT = "agent_chat"
+ENTRYPOINT_AGENT_STREAM = "agent_stream"
+ENTRYPOINT_RECOVERY = "recovery"
+
+# Fields worth a warning when the record cannot be filled: an audit row missing any of these is still written,
+# but the gap is logged rather than passing silently.
+AUDIT_IMPORTANT_FIELDS = ("correlation_id", "user_id", "chat_id", "intent", "outcome", "status", "model")
+
+# ---------------------------------------------------------------------------
+# Data retention (app/services/retention.py)
+# ---------------------------------------------------------------------------
+# Rows older than these are deleted by the retention sweeper. All of it is best-effort: a failed sweep is logged
+# and retried on the next pass, it can never block a turn.
+CHAT_SUMMARY_RETENTION_DAYS = 365
+# Account-to-email mappings. Note this is measured from updated_at, which is refreshed whenever the RM states
+# the mapping again — a mapping that is only ever read, never restated, expires a year after it was given.
+CLIENT_CONTACT_RETENTION_DAYS = 365
+# The compliance audit trail. Check this against the client's own policy: banks often require years, not one.
+QUERY_AUDIT_RETENTION_DAYS = 365
+# An interrupted run nobody resumed within this window is dead for good, so its row is purged.
+GRAPH_CHECKPOINT_RETENTION_DAYS = 1
+# How often the retention sweep runs; it also runs once at startup.
+RETENTION_SWEEP_INTERVAL_HOURS = 24
+# Rows deleted per statement, so a large purge never holds a long lock on a live table.
+RETENTION_DELETE_BATCH_SIZE = 5000
+
+# ---------------------------------------------------------------------------
+# Crash recovery of interrupted turns (app/services/recovery.py)
+# ---------------------------------------------------------------------------
+RUN_STATUS_RUNNING = "running"
+RUN_STATUS_RESUMING = "resuming"
+# Terminal states. The row is kept, not deleted, so a finished turn can still be inspected or audited; the
+# retention sweep removes it after GRAPH_CHECKPOINT_RETENTION_DAYS. Neither is ever picked up for resume.
+RUN_STATUS_COMPLETED = "completed"
+RUN_STATUS_CANCELLED = "cancelled"  # the RM pressed Stop; kept apart from a failure so the record stays honest
+RUN_STATUS_TIMED_OUT = "timed_out"  # a node or the turn ran past its limit
+RUN_STATUS_FAILED = "failed"
+TERMINAL_RUN_STATUSES = (RUN_STATUS_COMPLETED, RUN_STATUS_CANCELLED, RUN_STATUS_TIMED_OUT, RUN_STATUS_FAILED)
+
+# A run whose heartbeat is older than this lost the pod that owned it, so it may be resumed. Kept above
+# TURN_TIMEOUT_SECONDS (300s) so a slow but living turn is never mistaken for a dead one.
+RUN_STALE_AFTER_SECONDS = 900.0
+# How often the recovery sweeper looks for stale runs; it also runs once at startup.
+RUN_RECOVERY_INTERVAL_SECONDS = 300.0
+# Resume attempts before a run is marked failed and left for the purge, so a run that kills its pod cannot
+# take down every pod that picks it up.
+MAX_RESUME_ATTEMPTS = 2
+# A claim older than this is treated as abandoned and may be taken over (the claiming pod died mid-resume).
+RUN_CLAIM_EXPIRY_SECONDS = 1800.0

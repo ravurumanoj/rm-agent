@@ -59,11 +59,13 @@ def build_stage_tasks(state: GraphState) -> list[AgentTask]:
             rm_message=state.get("user_message", ""),
             conversation_summary=state.get("conversation_summary", ""),
             entities=entities,
+            client_contacts=state.get("client_contacts") or {},
             handoff_context=handoff,
             extra_instruction=step.extra_instruction,
             attempt=attempt,
             stage=stage_index + 1,
             metadata=state.get("metadata") or {},
+            mcp_servers=state.get("mcp_servers") or [],
         )
         for step in stage.steps
     ]

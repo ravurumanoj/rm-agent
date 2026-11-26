@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.constants import HISTORY_BLOCK_MAX_CONTENT_LEN
+from app.utils.datetime_utils import format_timestamp
 from app.utils.logger import logger
 
 
@@ -61,8 +62,9 @@ class InMemoryCheckpointer:
         with self._lock:
             self._touch_session(session_id)
             turns = self._history.setdefault(session_id, deque(maxlen=self._max_turns_per_session))
-            turns.append({"role": "user", "content": user_message})
-            turns.append({"role": "assistant", "content": assistant_message})
+            at = datetime.now(timezone.utc).isoformat()  # when the turn happened, shown in the history block
+            turns.append({"role": "user", "content": user_message, "at": at})
+            turns.append({"role": "assistant", "content": assistant_message, "at": at})
 
     def get_recent_history(self, session_id: str, max_turns: int = 3) -> list[dict[str, str]]:
         if not session_id.strip():
@@ -85,7 +87,8 @@ class InMemoryCheckpointer:
             content = str(entry.get("content", "")).strip().replace("\n", " ")
             if len(content) > HISTORY_BLOCK_MAX_CONTENT_LEN:
                 content = content[: HISTORY_BLOCK_MAX_CONTENT_LEN - 3] + "..."
-            lines.append(f"  {role}: {content}")
+            sent_at = format_timestamp(entry.get("at", ""))  # same prefix as the Unique history block
+            lines.append(f"  [{sent_at}] {role}: {content}" if sent_at else f"  {role}: {content}")
         return "\n".join(lines) + "\n\n"
 
     def clear_session(self, session_id: str) -> None:

@@ -112,8 +112,12 @@ async def invoke_structured(
     label: str,
     max_attempts: int = 2,
     post_validate: Callable[[T], T] | None = None,
+    on_retry: Callable[[int, Exception], None] | None = None,
 ) -> T:
-    """Call the LLM until its JSON validates against schema (and post_validate), up to max_attempts."""
+    """Call the LLM until its JSON validates against schema (and post_validate), up to max_attempts.
+
+    on_retry(attempt, error) runs when a rejected reply is asked again, e.g. to trace why it was rejected.
+    """
     conversation = list(messages)
     last_error: Exception | None = None
     fixer_used = False
@@ -146,6 +150,8 @@ async def invoke_structured(
                 "[STRUCTURED] rejected label=%s attempt=%s/%s error=%s raw=%s",
                 label, attempt, max_attempts, preview(str(exc)), preview(text),
             )
+            if on_retry is not None and attempt < max(1, max_attempts):
+                on_retry(attempt, exc)
             conversation = [
                 *conversation,
                 AIMessage(content=text),

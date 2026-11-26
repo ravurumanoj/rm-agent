@@ -12,8 +12,8 @@ ENV_FILE = os.getenv("APP_ENV_FILE", str(_DEFAULT_ENV_FILE))
 
 
 class Settings(BaseSettings):
-    """Environment-driven application settings. See .env.example for all
-    keys."""
+    """Environment-driven application settings. Fields follow the order of
+    .env.example; see that file for all keys."""
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,
@@ -22,124 +22,90 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    APP_NAME: str = "rm-agent"
-    API_V1_STR: str = ""
-    VERSION: str = "0.1.0"
-    DESCRIPTION: str = "Agentic AI assistant for relationship managers."
-    DEBUG: bool = False
-    RELOAD: bool = False
-    HOST: str = "0.0.0.0"
-    PORT: int = 8000
-    LOG_LEVEL: str = "info"
-    BACKEND_CORS_ORIGINS: list[str] = []
-
+    # LLM provider: unique_ai | openai (openai = OpenAI or any OpenAI-compatible on-prem LLM service)
     LLM_PROVIDER: str = LLM_PROVIDER_UNIQUE
-    LLM_FALLBACK_MODELS: str = ""
-    # Comma-separated models each provider serves (besides UNIQUE_MODEL_NAME / LLMAAS_MODEL); a model may be in both.
-    UNIQUE_MODELS: str = ""
-    LLMAAS_MODELS: str = ""
+
+    # Unique AI (required when LLM_PROVIDER=unique_ai)
+    UNIQUE_API_BASE_URL: str = "https://api.genix.dev.echonet/public/chat"
+    UNIQUE_MODEL_NAME: str = "mistral-medium-3-5-0"
+    UNIQUE_APP_ID: str = ""
+    UNIQUE_APP_KEY: str = ""
+    UNIQUE_API_VERSION: str = "2023-12-06"
+    ADMIN_CLM_ASSISTANT_ID: str = "assistant_zy708h5r71qr4k50miwduxuy"
 
     # LLM-as-a-service (LLMaaS) endpoint exposing the OpenAI API; the client provides the key.
     LLMAAS_BASE_URL: str = ""
     LLMAAS_API_KEY: str = ""
-    LLMAAS_MODEL: str = ""
-    LLMAAS_TEMPERATURE: float = 0.3
-    LLMAAS_MAX_TOKENS: int = 60000
+    LLMAAS_MODEL: str = "nemotron-3-super-120b"
 
-    UNIQUE_API_BASE_URL: str = ""
-    UNIQUE_API_VERSION: str = "2023-12-06"
-    UNIQUE_MODEL_NAME: str = ""
-    UNIQUE_APP_ID: str = ""
-    UNIQUE_APP_KEY: str = ""
-    UNIQUE_COMPANY_ID: str = "307071782207144087"
-    UNIQUE_USER_ID: str = "380715897637093530"
-    UNIQUE_WEBHOOK_VERIFY_SIGNATURE: bool = False
-    UNIQUE_WEBHOOK_ENDPOINT_SECRET: str = ""
-    UNIQUE_WEBHOOK_EXPECTED_MODULE_NAME: str = ""
-    UNIQUE_STEPS_ENABLED: bool = True
-    UNIQUE_STREAM_REPLY: bool = False
-    UNIQUE_STREAM_CHUNK_WORDS: int = 40
-    # Conversation history read from the Unique chat: recent turns verbatim, older ones summarised by the LLM.
-    UNIQUE_HISTORY_ENABLED: bool = True
-    HISTORY_RAW_TURNS: int = 3
-    HISTORY_SUMMARY_MAX_TURNS: int = 20
-    HISTORY_SUMMARY_TIMEOUT_SECONDS: float = 30.0
+    # --- Local setup only (optional) ---
 
-    SSE_ENABLED: bool = False
-    SSE_WEBHOOK_URL: str = "http://127.0.0.1:8000/relationship-manager/webhook"
-    SSE_MAX_CONCURRENT: int = 10
-    SSE_URL: str = ""
-    SSE_SUBSCRIPTIONS: str = "unique.chat.external-module.chosen"  # comma-separated
-    SSE_ASSISTANT_ID: str = ""  # blank: accept events for any assistant
+    UNIQUE_COMPANY_ID: str = ""
+    UNIQUE_USER_ID: str = ""
 
-    # Call-level retries: only retryable errors (timeouts, connection drops, 5xx, 429), exponential back-off + jitter.
-    LLM_MAX_RETRIES: int = 2
-    LLM_RETRY_BASE_DELAY: float = 1.0
-    LLM_RETRY_BACKOFF_MULTIPLIER: float = 2.0
-    LLM_RETRY_MAX_DELAY: float = 30.0
-    RETRY_JITTER_RATIO: float = 0.25
-    TOOL_MAX_RETRIES: int = 2
-    TOOL_RETRY_BASE_DELAY: float = 1.0
-    TOOL_RETRY_MAX_DELAY: float = 8.0
-    # Off by default: with AGENT_TOOL_TIMEOUT_SECONDS at 300 s, retrying a timeout could hold a turn for minutes.
-    TOOL_RETRY_ON_TIMEOUT: bool = False
-    ADMIN_AGENT_MAX_RETRIES: int = 1
-    # Map-reduce of large data (app/components/map_reduce): at the agent level for tool results, and over the
-    # merged evidence of all agents. Token figures are estimates (MAP_REDUCE_CHARS_PER_TOKEN).
-    MAP_REDUCE_ENABLED: bool = True
-    MAP_REDUCE_CONTEXT_WINDOW_TOKENS: int = 128_000
-    # Share of the window tool results may fill inside one agent run (the rest is prompt, reasoning, answer).
-    MAP_REDUCE_AGENT_CONTEXT_SHARE: float = 0.5
-    MAP_REDUCE_TRIGGER_TOKENS: int = 40_000  # one result, or one step's results together, above this is reduced
-    MAP_REDUCE_MIN_TOKENS: int = 4_000  # results below this are never reduced
-    MAP_REDUCE_CHUNK_TOKENS: int = 24_000  # per map call; smaller chunks extract more reliably
-    MAP_REDUCE_MAX_PARALLEL: int = 4
-    MAP_REDUCE_MAX_DEPTH: int = 3
-    MAP_REDUCE_CHARS_PER_TOKEN: float = 3.5
-    # Server-level circuit breaker: after this many failed calls in a row a dependency is skipped for the cooldown.
-    CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = 5
-    CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = 60.0
-
-    SSL_CA_CERT_PATH: str = ""
-    SSL_VERIFY: bool = True
+    # Proxy
     HTTP_PROXY: str = ""
     HTTPS_PROXY: str = ""
     NO_PROXY: str = ""
 
-    MEMORY_STORAGE_PATH: str = "data/memory/sessions.json"
-    LONG_TERM_MEMORY_PATH: str = "data/memory/long_term_memory.json"
+    # SSL
+    SSL_CA_CERT_PATH: str = ""
+    SSL_VERIFY: bool = False
 
-    POSTGRES_HOST: str = "localhost"
-    POSTGRES_PORT: int = 5432
-    POSTGRES_USER: str = "postgres"
-    POSTGRES_PASSWORD: str = ""
-    POSTGRES_DATABASE: str = "rm_agent"
-    POSTGRES_ENABLED: bool = False
-    MEMORY_DATABASE_URL_OVERRIDE: Optional[str] = None
-    DB_ECHO: bool = False
-    DB_STARTUP_REQUIRED: bool = False
-    DB_CONNECT_TIMEOUT_SECONDS: int = 3
+    # Unique Event Socket (SSE) listener -> forwards events to the local webhook
+    SSE_ENABLED: bool = False
+    SSE_WEBHOOK_URL: str = "http://127.0.0.1:8000/relationship-manager/webhook"
+    SSE_URL: str = "https://api.genix.dev.echonet/public/event-socket/events/stream"
+    SSE_SUBSCRIPTIONS: str = "unique.chat.external-module.chosen"  # comma-separated
+    SSE_ASSISTANT_ID: str = ""  # blank: accept events for any assistant
+    SSE_MAX_CONCURRENT: int = 10
 
-    MCP_ENABLED: bool = False
-    MCP_SERVER_URL: str = ""
-    MCP_CRM_SERVER_URL: str = ""
-    MCP_TRANSPORT: str = "streamable_http"
-    MCP_TIMEOUT: float = 15.0
-    MCP_MAX_TOOL_ITERATIONS: int = 5
+    # Server bind
+    HOST: str = "0.0.0.0"
+    PORT: int = 8000
 
-    GRAPH_CHECKPOINTER_ENABLED: bool = True
+    # --- End of local setup ---
 
+    # Webhook security; the secret is required when verification is on
+    UNIQUE_WEBHOOK_VERIFY_SIGNATURE: bool = False
+    UNIQUE_WEBHOOK_ENDPOINT_SECRET: str = ""
+
+    # App
+    APP_NAME: str = "rm-agent"
+    VERSION: str = "0.1.0"
+    DESCRIPTION: str = "RM Agent for relationship managers."
+    DEBUG: bool = False
+    RELOAD: bool = False
+    BACKEND_CORS_ORIGINS: list[str] = []
+
+    # Logging
+    LOG_LEVEL: str = "info"
+    ENABLE_FILE_LOGGING: bool = True
+    LOG_FILE: str = "logs/app.log"
+    # json: one JSON object per line with correlation/trace ids, for ELK. text: readable lines for local work.
+    LOG_FORMAT: str = "json"
+    # "short" logs only the first/last LOG_PAYLOAD_EDGE_CHARS chars of prompts, replies and tool results; "full" logs all.
+    LOG_PAYLOAD_MODE: str = LOG_PAYLOAD_MODE_FULL
+    LOG_PAYLOAD_EDGE_CHARS: int = 200
+
+    # Compliance audit stream (one record per query); separate file/index with stricter retention and access.
     AUDIT_ENABLED: bool = True
-    PII_MASKING_ENABLED: bool = False
+    AUDIT_LOG_FILE: str = "logs/app.log"
 
+    # Arize Phoenix observability
     PHOENIX_ENABLED: bool = True
     PHOENIX_PROJECT_NAME: str = "rm-agent"
-    PHOENIX_OTLP_ENDPOINT: str = "http://127.0.0.1:6006/v1/traces"
     PHOENIX_LOCAL_MODE: bool = False
-    PHOENIX_DEPLOYED_OTLP_ENDPOINT: str = ""
-    PHOENIX_SPACE_ID: str = ""
+    PHOENIX_OTLP_ENDPOINT: str = "http://127.0.0.1:6006/v1/traces"
+    PHOENIX_DEPLOYED_OTLP_ENDPOINT: str = "https://arize-ax-poc-31f30057.data.cloud.net.intra/v1/traces"
+    PHOENIX_SPACE_ID: str = "U3BhY2U6MzA6MW1ndw=="
     PHOENIX_API_KEY: str = ""
-    PHOENIX_CAPTURE_MESSAGE_CONTENT: bool = True
+    # What spans send to Arize: "full" prompts, inputs, outputs and tool arguments; "short" the same, trimmed to
+    # PHOENIX_CONTENT_EDGE_CHARS at each end; "partial" the query's own input and output only, nothing from the
+    # nodes, agents, tools and LLM calls inside it; "off" none of them. Attributes, token counts, statuses and
+    # failure messages are always sent. "true"/"false" still read as full/off.
+    PHOENIX_CAPTURE_MESSAGE_CONTENT: str = "full"
+    PHOENIX_CONTENT_EDGE_CHARS: int = 200
     # llm.provider on LLM spans. Arize matches cost configs on llm.model_name (+ this value when the config sets a
     # provider), so it must equal the provider entered in the custom model config. Empty: the LLM_PROVIDER name.
     PHOENIX_LLM_PROVIDER: str = ""
@@ -149,23 +115,24 @@ class Settings(BaseSettings):
     # token by default, or tiktoken when enabled (its vocabulary must be cached or downloadable).
     PHOENIX_TIKTOKEN_ESTIMATE: bool = False
 
-    LTM_ENABLED: bool = False
-    QDRANT_LOCATION: str = ":memory:"
-    QDRANT_EPISODIC_COLLECTION: str = "episodic_memory"
-    QDRANT_EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
-    EPISODIC_TOP_K: int = 3
-    EPISODIC_MIN_SCORE: float = 0.30
-    EPISODIC_SUMMARY_MAX_LEN: int = 400
+    # Comma-separated models each provider serves (besides UNIQUE_MODEL_NAME / LLMAAS_MODEL); a model may be in both.
+    UNIQUE_MODELS: str = "mistral-medium-3-5-0, gemma-4-31b-it"
+    LLMAAS_MODELS: str = "nemotron-3-super-120b, gemma-4-31b-it, qwen3-8-27b-fp8, mistral-medium-3-5-0, muse-glimmer-30b"
+    # Tried in order when the primary model call fails
+    LLM_FALLBACK_MODELS: str = "nemotron-3-super-120b, gemma-4-31b-it, mistral-medium-3-5-0, qwen3-8-27b-fp8, muse-glimmer-30b"
+    LLMAAS_TEMPERATURE: float = 0.3
+    LLMAAS_MAX_TOKENS: int = 100000
 
-    DEFAULT_AGENT_TIMEOUT: int = 600
-    MAX_AGENT_ITERATIONS: int = 5
-    AGENT_MAX_REPLAN_LOOPS: int = 2
-    AGENT_TOOL_TIMEOUT_SECONDS: float = 300.0
-    AGENT_MAX_PARALLEL_TOOL_CALLS: int = 8
-    AGENT_EVIDENCE_MAX_CHARS_PER_SOURCE: int = 400000
-    AGENT_STRUCTURED_OUTPUT_ATTEMPTS: int = 2
-    ADMIN_AGENT_TIMEOUT_SECONDS: float = 600.0
-    ADMIN_CLM_ASSISTANT_ID: str = "assistant_bpo9dt6zgqei@gv2ay1oozu3"
+    # Chat UI feedback in the Unique chat
+    UNIQUE_STEPS_ENABLED: bool = True
+    UNIQUE_PROGRESS_ENABLED: bool = True
+    UNIQUE_STREAM_REPLY: bool = True
+    UNIQUE_STREAM_CHUNK_WORDS: int = 40
+    # Real streaming of the final answer by Unique (Integrated.chat_stream_completion) when the answer's model is
+    # served by Unique; LLMaaS / fallback models keep the UNIQUE_STREAM_REPLY replay above.
+    UNIQUE_NATIVE_STREAMING: bool = True
+
+    # Admin agent / CLM chat
     ADMIN_CLM_CHAT_ID: str = ""
     # False: every admin query opens a new CLM chat, so earlier questions (of any RM) never leak into the CLM's
     # context and parallel turns cannot read each other's answers. True: reuse ADMIN_CLM_CHAT_ID.
@@ -173,19 +140,108 @@ class Settings(BaseSettings):
     # Field the CLM answer is awaited on. completedAt is set after the CLM's post-processing, when the inline
     # <sup>k</sup> markers and the references are final; stoppedStreamingAt can return before references exist.
     ADMIN_CLM_STOP_CONDITION: str = "completedAt"
-    ENABLE_FILE_LOGGING: bool = True
-    LOG_FILE: str = "logs/app.log"
-    # json: one JSON object per line with correlation/trace ids, for ELK. text: readable lines for local work.
-    LOG_FORMAT: str = "json"
-    # Compliance audit stream (one record per query); separate file/index with stricter retention and access.
-    AUDIT_LOG_FILE: str = "logs/audit.log"
-    # "short" logs only the first/last LOG_PAYLOAD_EDGE_CHARS chars of prompts, replies and tool results; "full" logs all.
-    LOG_PAYLOAD_MODE: str = LOG_PAYLOAD_MODE_SHORT
-    LOG_PAYLOAD_EDGE_CHARS: int = 200
 
-    # Not used yet: app/services/entitlements.py and app/services/guardrails.py are unimplemented placeholders.
-    # ENTITLEMENTS_ENABLED: bool = True
-    # GUARDRAILS_ENABLED: bool = True
+    # Conversation history read from the Unique chat: recent turns verbatim, older ones summarised by the LLM.
+    UNIQUE_HISTORY_ENABLED: bool = True
+    HISTORY_RAW_TURNS: int = 3
+    # Character budget for the older turns sent to the summariser; the oldest turns are dropped to fit it, and
+    # the last turn kept is never split, so the total can run past this by up to one turn.
+    HISTORY_SUMMARY_MAX_CHARS: int = 200000
+    # Length the rolling summary is kept under (words); the summariser drops the least useful details to stay in it.
+    HISTORY_SUMMARY_MAX_WORDS: int = 400
+    HISTORY_SUMMARY_TIMEOUT_SECONDS: float = 40.0
+    # Reading the chat history from Unique. Past this limit (or on any error) a warning is logged and the turn goes
+    # on without that history; the summary of older turns keeps its own limit above.
+    HISTORY_FETCH_TIMEOUT_SECONDS: float = 20.0
+
+    # Postgres: stores only the rolling chat-history summary (table chat_history_summary).
+    POSTGRES_ENABLED: bool = False
+    POSTGRES_HOST: str = "localhost"
+    POSTGRES_PORT: int = 5432
+    POSTGRES_USER: str = "postgres"
+    POSTGRES_PASSWORD: str = ""
+    POSTGRES_DATABASE: str = "rm_agent"
+    DB_ECHO: bool = False
+    DB_STARTUP_REQUIRED: bool = False
+    DB_CONNECT_TIMEOUT_SECONDS: int = 3
+
+    # Graph runtime
+    GRAPH_CHECKPOINTER_ENABLED: bool = True
+    # Whole turn: history load plus every graph node, until the answer is ready. Past it the RM gets a reply saying
+    # the request timed out and which steps could not be completed.
+    TURN_TIMEOUT_SECONDS: float = 300.0
+    # Time limit of each graph node. NODE_TIMEOUT_OVERRIDES gives every node its own limit (change one value to tune
+    # that node); a node left out of it uses NODE_TIMEOUT_SECONDS. Set in .env, it replaces this whole dict (JSON),
+    # e.g. NODE_TIMEOUT_OVERRIDES={"admin_agent": 180, "final_agent": 150}.
+    # An agent past its limit is reported as "not retrieved" and the turn goes on; reduce_outputs and
+    # sufficiency_check go on with their fallback; any other node ends the turn with the timeout reply.
+    NODE_TIMEOUT_SECONDS: float = 120.0
+    NODE_TIMEOUT_OVERRIDES: dict[str, float] = {
+        "orchestrator": 90.0,  # reads the question and plans which agents run
+        "portfolio_agent": 120.0,
+        "client_interaction_agent": 90.0,
+        "admin_agent": 120.0,  # also how long the CLM assistant's answer is awaited
+        "reduce_outputs": 120.0,  # condenses large evidence (map-reduce)
+        "sufficiency_check": 90.0,
+        "final_agent": 120.0,  # writes the answer
+        # Bookkeeping nodes: no LLM or tool call, they never come near the limit.
+        "stage_dispatch": 60.0,
+        "stage_join": 60.0,
+        "direct_reply": 60.0,
+        "safe_decline": 60.0,
+        "ask_human": 60.0,
+    }
+
+    # Agent loop
+    # Reason -> tool call -> observe rounds per agent. An agent that still has tool calls pending when the last
+    # round is used up gets one extra LLM call to write its summary, so this is N steps, up to N+1 LLM calls.
+    MAX_AGENT_ITERATIONS: int = 3
+    # Extra retrieval rounds the sufficiency check may ask for. Each round is checked, so N re-plans means the
+    # sufficiency check runs up to N+1 times in a turn: 1 means at most 2 checks.
+    AGENT_MAX_REPLAN_LOOPS: int = 1
+    # Default time limit of one tool call, for every tool the agents use.
+    AGENT_TOOL_TIMEOUT_SECONDS: float = 100.0
+    AGENT_MAX_PARALLEL_TOOL_CALLS: int = 8
+    # Safety cap per tool output in the evidence. With map-reduce on it is applied only when consolidation could not
+    # bring the evidence within the context budget; otherwise the LLM consolidation decides what is kept.
+    AGENT_EVIDENCE_MAX_CHARS_PER_SOURCE: int = 40000
+    AGENT_STRUCTURED_OUTPUT_ATTEMPTS: int = 2
+
+    # Call-level retries: only retryable errors (timeouts, connection drops, 5xx, 429), exponential back-off + jitter.
+    LLM_MAX_RETRIES: int = 2
+    LLM_RETRY_BASE_DELAY: float = 1.0
+    LLM_RETRY_BACKOFF_MULTIPLIER: float = 2.0
+    LLM_RETRY_MAX_DELAY: float = 60.0
+    RETRY_JITTER_RATIO: float = 0.25
+    TOOL_MAX_RETRIES: int = 3
+    TOOL_RETRY_BASE_DELAY: float = 1.0
+    TOOL_RETRY_MAX_DELAY: float = 30.0
+    # Off by default: every retry of a timed-out call waits another full AGENT_TOOL_TIMEOUT_SECONDS.
+    TOOL_RETRY_ON_TIMEOUT: bool = False
+    ADMIN_AGENT_MAX_RETRIES: int = 1
+
+    # Server-level circuit breaker: after this many failed calls in a row a dependency is skipped for the cooldown.
+    CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = 5
+    CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = 60.0
+
+    # --- MCP tools (app/tools/mcp) ---
+    # Comma-separated Unique MCP server ids each agent may use (placeholders: replace with the real ids).
+    # If none of them is enabled for the chat, the agent skips its lookup and the RM is asked to connect it.
+    MCP_PORTFOLIO_SERVER_IDS: str = "aaa-mcp-server-id"
+    MCP_CLIENT_INTERACTION_SERVER_IDS: str = "outlook-mcp-server-id,fano-mcp-server-id"
+
+    # Map-reduce of large data (app/components/map_reduce): at the agent level for tool results, and over the
+    # merged evidence of all agents. Token figures are estimates (MAP_REDUCE_CHARS_PER_TOKEN).
+    MAP_REDUCE_ENABLED: bool = True
+    MAP_REDUCE_CONTEXT_WINDOW_TOKENS: int = 128000
+    # Share of the window tool results may fill inside one agent run (the rest is prompt, reasoning, answer).
+    MAP_REDUCE_AGENT_CONTEXT_SHARE: float = 0.5
+    MAP_REDUCE_TRIGGER_TOKENS: int = 40000  # one result, or one step's results together, above this is reduced
+    MAP_REDUCE_MIN_TOKENS: int = 4000  # results below this are never reduced
+    MAP_REDUCE_CHUNK_TOKENS: int = 30000  # per map call; smaller chunks extract more reliably
+    MAP_REDUCE_MAX_PARALLEL: int = 4
+    MAP_REDUCE_MAX_DEPTH: int = 3
+    MAP_REDUCE_CHARS_PER_TOKEN: float = 3.5
 
     @property
     def LOG_PAYLOAD_FULL(self) -> bool:
@@ -201,25 +257,6 @@ class Settings(BaseSettings):
             for m in self.LLM_FALLBACK_MODELS.split(",")
             if m.strip()
         ]
-
-    @property
-    def MEMORY_DATABASE_URL(self) -> str:
-        """Return SQLAlchemy DB URL used by memory/checkpointer
-        components."""
-        if self.MEMORY_DATABASE_URL_OVERRIDE:
-            return self.MEMORY_DATABASE_URL_OVERRIDE
-        from urllib.parse import quote_plus
-
-        password = quote_plus(self.POSTGRES_PASSWORD)
-        return (
-            f"postgresql+psycopg://{self.POSTGRES_USER}:{password}"
-            f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DATABASE}"
-        )
-
-    @property
-    def MCP_EFFECTIVE_SERVER_URL(self) -> str:
-        """Compatibility alias for legacy/new MCP URL setting names."""
-        return self.MCP_CRM_SERVER_URL or self.MCP_SERVER_URL
 
     @property
     def PHOENIX_EFFECTIVE_OTLP_ENDPOINT(self) -> str:
@@ -249,8 +286,6 @@ class Settings(BaseSettings):
         "UNIQUE_MODEL_NAME",
         "UNIQUE_APP_ID",
         "UNIQUE_APP_KEY",
-        "UNIQUE_COMPANY_ID",
-        "UNIQUE_USER_ID",
     )
 
     def default_model_for(self, provider: Optional[str] = None) -> str:
@@ -281,11 +316,6 @@ class Settings(BaseSettings):
         scaffold mode.
         """
         missing_provider = self.missing_llm_settings()
-        missing_mcp: list[str] = []
-        if self.MCP_ENABLED and not self.MCP_EFFECTIVE_SERVER_URL.strip():
-            missing_mcp.append(
-                "MCP_SERVER_URL (or MCP_CRM_SERVER_URL)"
-            )
 
         missing_phoenix: list[str] = []
         if self.PHOENIX_ENABLED:
@@ -306,7 +336,6 @@ class Settings(BaseSettings):
 
         return {
             "provider": missing_provider,
-            "mcp": missing_mcp,
             "phoenix": missing_phoenix,
         }
 

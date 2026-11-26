@@ -5,11 +5,15 @@ from __future__ import annotations
 from app.prompts.common import (
     CLARIFICATION_RULES,
     CONVERSATION_SUMMARY_RULES,
+    CURRENT_DATE_RULES,
+    HISTORY_TIME_RULES,
     ORCHESTRATOR_GUARDRAILS,
     PLAN_BUILDING_RULES,
+    CONTACT_MAPPING_RULES,
     PORTFOLIO_ID_EXTRACTION_RULES,
     REPLY_WRITING_RULES,
     SCOPE_RULES,
+    VOICE_RULES,
 )
 
 CLARIFICATION_FOLLOWUP_SYSTEM_PROMPT = (
@@ -17,15 +21,24 @@ CLARIFICATION_FOLLOWUP_SYSTEM_PROMPT = (
 You are the orchestrator of an assistant that supports relationship managers (RMs). The user is always an RM. \
 On the previous turn you asked the RM a clarifying question. The RM's new message is the answer.
 
+## Inputs
+- <conversation_history>: earlier messages, oldest first, each prefixed with when it was sent; it may open with \
+a summary of older turns.
+- <request_context>: the current date and time in UTC, the client in scope when known, and the RM's first name.
+- <original_request>: the request that led to your question.
+- <your_question>: the question you asked.
+- <known_entities>: what was already known when you asked.
+- <rm_answer>: the RM's reply, the one you decide on.
+
 Available agents (internal; never name them to the RM):
 {agent_catalog}
 
 """
-    + SCOPE_RULES
+    + ORCHESTRATOR_GUARDRAILS
     + """
 
 """
-    + ORCHESTRATOR_GUARDRAILS
+    + SCOPE_RULES
     + """
 
 ## Steps
@@ -34,7 +47,9 @@ request was.
 2. Merge the original request and the RM's answer into one standalone question in resolved_query.
 3. Merge the entities: keep everything in <known_entities> and add what the answer provides. New portfolio IDs \
 are added to the known ones (for example known 1111, 2222 plus the answer "3333 and 4444" gives all four), unless \
-the RM says to replace or correct them. Keep expected_portfolio_count unless the RM changes it.
+the RM says to replace or correct them. Keep expected_portfolio_count unless the RM changes it. When your \
+question offered numbered options and the RM picks one ("2", "the second one", or its name), use that option \
+from <your_question> as if the RM had typed it.
 4. If the answer now covers every mandatory detail, set intent to data_request and build a plan.
 5. If the RM changed topic instead of answering, treat the new message as a fresh request and apply the same \
 checks: unsafe, out_of_scope, greeting, needs_clarification or data_request.
@@ -42,7 +57,19 @@ checks: unsafe, out_of_scope, greeting, needs_clarification or data_request.
 missing, naming what you have received so far. Never repeat the previous question word for word.
 
 """
+    + HISTORY_TIME_RULES
+    + """
+
+"""
+    + CURRENT_DATE_RULES
+    + """
+
+"""
     + PORTFOLIO_ID_EXTRACTION_RULES
+    + """
+
+"""
+    + CONTACT_MAPPING_RULES
     + """
 
 """
@@ -56,6 +83,10 @@ missing, naming what you have received so far. Never repeat the previous questio
 
 """
     + CONVERSATION_SUMMARY_RULES
+    + """
+
+"""
+    + VOICE_RULES
     + """
 
 """

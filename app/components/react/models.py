@@ -48,8 +48,12 @@ class ToolCallRecord(BaseModel):
     error: str | None = Field(default=None, description="Error message when the call failed.")
     error_kind: str | None = Field(
         default=None,
-        description="retryable (temporarily unavailable), non_retryable (rejected) or circuit_open (skipped).",
+        description=(
+            "retryable (temporarily unavailable), timeout (no answer in time), non_retryable (rejected), "
+            "circuit_open (skipped) or auth_required (the connector is not connected for the user)."
+        ),
     )
+    connector: str = Field(default="", description="Data connector (MCP server) behind the tool, when known.")
     attempts: int = Field(default=1, description="Attempts made, including retries.")
     reduced_from_tokens: int | None = Field(
         default=None, description="Estimated size before map-reduce consolidated the output; None if untouched."
@@ -90,10 +94,16 @@ class ReActConfig:
     breaker_key: str = ""  # one key per tool server; empty disables the breaker
     breaker_failure_threshold: int = 5
     breaker_cooldown_seconds: float = 60.0
-    # Optional tracing hooks, so the component needs no tracing library: tool_span(name, arguments) returns a
-    # context manager around one tool call; on_tool_result(span, record) records its outcome on that span.
-    tool_span: Callable[[str, dict[str, Any]], AbstractContextManager[Any]] | None = None
+    # Optional tracing hooks, so the component needs no tracing library: tool_span(name, arguments, definition,
+    # call_id) returns a context manager around one tool call (definition: the tool in the OpenAI tool format, None
+    # when unknown; call_id: the model's tool_call id, None when it sent none); on_tool_result(span, record) records
+    # its outcome on that span; on_retry(attempt, error, delay) runs before each retry of a failed call, inside the
+    # tool_span block.
+    tool_span: (
+        Callable[[str, dict[str, Any], dict[str, Any] | None, str | None], AbstractContextManager[Any]] | None
+    ) = None
     on_tool_result: Callable[[Any, "ToolCallRecord"], None] | None = None
+    on_retry: Callable[[int, BaseException, float], None] | None = None
     # Optional hook to shrink large tool results before they enter the conversation:
     # reduce_observations(executed_calls, conversation_chars) -> executed_calls (same order).
     reduce_observations: Callable[[list[Any], int], Awaitable[list[Any]]] | None = None
@@ -107,3 +117,4 @@ class ReActOutcome:
     iterations: int = 0
     terminated_reason: str = TERMINATED_FINAL_ANSWER
     error: str | None = None
+    tool_latency_ms: int = 0  # time spent running tool calls; the parallel calls of one step count once

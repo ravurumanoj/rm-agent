@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from langgraph.graph import END
 from langgraph.types import Send
 
 from app.config import settings
@@ -35,12 +36,47 @@ _INTENT_TO_NODE = {
 }
 
 
+# The next_after_* helpers below hold the routing rules and nothing else: no logging and no side effects, so
+# app/graph/resume.py can ask "where would this state have gone next?" without the decision being taken twice or
+# logged twice. The route_after_* edges are these helpers plus the log line LangGraph's routing writes.
+
+
+def next_after_orchestrator(state: GraphState) -> str:
+    """Node the orchestrator's decision routes to; an unknown intent declines safely."""
+    return _INTENT_TO_NODE.get(state["decision"].intent) or NODE_SAFE_DECLINE
+
+
+def next_after_stage_join(state: GraphState) -> str:
+    """The next stage while one remains, otherwise on to consolidating the evidence."""
+    completed, total = state.get("current_stage", 0), len(state["plan"].stages)
+    return NODE_STAGE_DISPATCH if completed < total else NODE_REDUCE_OUTPUTS
+
+
+def next_after_sufficiency(state: GraphState) -> str:
+    """Back to the orchestrator while the replan budget allows, otherwise on to the answer."""
+    verdict = state["sufficiency"].verdict
+    replan_allowed = state.get("replan_count", 0) < settings.AGENT_MAX_REPLAN_LOOPS
+    loop_back = verdict == VERDICT_ASK_HUMAN or (verdict == VERDICT_REPLAN and replan_allowed)
+    return NODE_ORCHESTRATOR if loop_back else NODE_FINAL_AGENT
+
+
+def next_after_release_gate(state: GraphState) -> str:
+    """Where the gate sends the turn, read from the state the gate has just updated.
+
+    Back to the orchestrator on a verdict that loops back (the draft was discarded), straight to the end when the
+    gate promoted the draft to final_output, and on to the final agent when there was no usable draft to promote.
+    """
+    if next_after_sufficiency(state) == NODE_ORCHESTRATOR:
+        return NODE_ORCHESTRATOR
+    return END if state.get("final_output") else NODE_FINAL_AGENT
+
+
 def route_after_orchestrator(state: GraphState) -> str:
     intent = state["decision"].intent
-    next_node = _INTENT_TO_NODE.get(intent)
-    if next_node is None:
-        logger.warning("[GRAPH] route from=orchestrator unknown_intent=%s next=%s (safe default)", intent, NODE_SAFE_DECLINE)
-        return NODE_SAFE_DECLINE
+    next_node = next_after_orchestrator(state)
+    if _INTENT_TO_NODE.get(intent) is None:
+        logger.warning("[GRAPH] route from=orchestrator unknown_intent=%s next=%s (safe default)", intent, next_node)
+        return next_node
     logger.info("[GRAPH] route from=orchestrator intent=%s next=%s", intent, next_node)
     return next_node
 
@@ -58,8 +94,17 @@ def fan_out_stage(state: GraphState) -> list[Send]:
 
 def route_after_stage_join(state: GraphState) -> str:
     completed, total = state.get("current_stage", 0), len(state["plan"].stages)
-    next_node = NODE_STAGE_DISPATCH if completed < total else NODE_REDUCE_OUTPUTS
+    next_node = next_after_stage_join(state)
     logger.info("[GRAPH] route from=stage_join stages_done=%s/%s next=%s", completed, total, next_node)
+    return next_node
+
+
+def route_after_release_gate(state: GraphState) -> str:
+    next_node = next_after_release_gate(state)
+    logger.info(
+        "[GRAPH] route from=release_gate verdict=%s released=%s next=%s",
+        getattr(state.get("sufficiency"), "verdict", "-"), bool(state.get("final_output")), next_node,
+    )
     return next_node
 
 
@@ -68,8 +113,7 @@ def route_after_sufficiency(state: GraphState) -> str:
     verdict = state["sufficiency"].verdict
     replan_count = state.get("replan_count", 0)
     replan_allowed = replan_count < settings.AGENT_MAX_REPLAN_LOOPS
-    loop_back = verdict == VERDICT_ASK_HUMAN or (verdict == VERDICT_REPLAN and replan_allowed)
-    next_node = NODE_ORCHESTRATOR if loop_back else NODE_FINAL_AGENT
+    next_node = next_after_sufficiency(state)
     if verdict == VERDICT_REPLAN and not replan_allowed:
         logger.warning(
             "[GRAPH] route from=sufficiency verdict=%s replans=%s/%s next=%s (replan budget exhausted; answering with gaps)",

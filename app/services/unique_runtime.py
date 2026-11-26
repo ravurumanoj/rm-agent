@@ -35,15 +35,19 @@ def _normalize_model_items(payload: Any) -> list[dict[str, Any]]:
     seen: set[str] = set()
     for item in payload:
         raw = item.to_dict() if hasattr(item, "to_dict") and callable(item.to_dict) else item
-        if not isinstance(raw, dict):
+        if isinstance(raw, str):  # get_models returns plain model ids
+            model_name = raw.strip()
+            raw = {"id": model_name}
+        elif isinstance(raw, dict):
+            model_name = str(
+                raw.get("id")
+                or raw.get("name")
+                or raw.get("model")
+                or raw.get("modelName")
+                or ""
+            ).strip()
+        else: 
             continue
-        model_name = str(
-            raw.get("id")
-            or raw.get("name")
-            or raw.get("model")
-            or raw.get("modelName")
-            or ""
-        ).strip()
         if not model_name:
             continue
         if model_name in seen:
@@ -79,7 +83,7 @@ def list_unique_models() -> list[dict[str, Any]]:
     if getter is None:
         raise RuntimeError("unique_sdk.LLMModels model-list API is unavailable in installed SDK")
 
-    payload = getter()
+    payload = getter(user_id=settings.UNIQUE_USER_ID, company_id=settings.UNIQUE_COMPANY_ID)
     models = _normalize_model_items(payload)
     logger.info("[UNIQUE] list_models_completed count=%s", len(models))  # failures raise to the route
     return models

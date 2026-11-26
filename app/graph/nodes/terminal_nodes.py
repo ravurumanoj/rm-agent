@@ -19,10 +19,12 @@ from app.graph.nodes.common import traced_node
 from app.graph.state import GraphState
 from app.schemas.orchestrator import ExtractedEntities, PendingClarification
 from app.utils.logger import logger, preview
+from app.utils.markdown import tidy_markdown
 
 
 def _reply(state: GraphState, node: str, outcome: str) -> dict[str, Any]:
-    reply = state["decision"].direct_reply
+    # Tidied like the final answer, so everything the RM reads has its spacing normalised the same way.
+    reply = tidy_markdown(state["decision"].direct_reply or "")
     logger.info("[GRAPH] terminal_reply node=%s outcome=%s reply=%s", node, outcome, preview(reply))
     return {"final_output": reply, "citations": [], "outcome": outcome, "node_trace": [node]}
 
@@ -40,7 +42,7 @@ async def safe_decline_node(state: GraphState) -> dict[str, Any]:
 @traced_node(NODE_ASK_HUMAN)
 async def ask_human_node(state: GraphState) -> dict[str, Any]:
     """Human-in-the-loop exit: the question is the reply; the next turn resumes from the pending record."""
-    question = state["decision"].clarification_question
+    question = tidy_markdown(state["decision"].clarification_question or "")
     pending = PendingClarification(
         original_query=state.get("resolved_query") or state.get("user_message", ""),
         question=question,

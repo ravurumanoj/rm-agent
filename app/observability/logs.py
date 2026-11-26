@@ -34,7 +34,8 @@ _STANDARD_RECORD_FIELDS = set(logging.LogRecord("", 0, "", 0, "", None, None).__
 
 
 _CORRELATION_FIELDS = {
-    LogField.CORRELATION_ID, LogField.SESSION_ID, LogField.USER_ID, LogField.TRACE_ID, LogField.SPAN_ID,
+    LogField.CORRELATION_ID, LogField.SESSION_ID, LogField.USER_ID, LogField.USER_NAME, LogField.USER_EMAIL,
+    LogField.TRACE_ID, LogField.SPAN_ID,
 }
 
 
@@ -46,6 +47,10 @@ def correlation_fields() -> dict[str, str]:
         fields[LogField.SESSION_ID] = context.session_id
     if context.user_id:
         fields[LogField.USER_ID] = context.user_id
+    if context.user_name:
+        fields[LogField.USER_NAME] = context.user_name
+    if context.user_email:
+        fields[LogField.USER_EMAIL] = context.user_email
     span_context = trace.get_current_span().get_span_context()
     if span_context.is_valid:
         fields[LogField.TRACE_ID] = format(span_context.trace_id, "032x")

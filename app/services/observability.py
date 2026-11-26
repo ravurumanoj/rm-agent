@@ -57,7 +57,9 @@ def observability_config() -> ObservabilityConfig:
         space_id=settings.PHOENIX_SPACE_ID.strip(),
         api_key=settings.PHOENIX_API_KEY.strip(),
         certificate_file=settings.SSL_CA_CERT_PATH.strip(),
-        capture_content=settings.PHOENIX_CAPTURE_MESSAGE_CONTENT,
+        content_mode=settings.PHOENIX_CAPTURE_MESSAGE_CONTENT,
+        # Optional setting: a config that does not define it keeps the default trim width of short mode.
+        content_edge_chars=getattr(settings, "PHOENIX_CONTENT_EDGE_CHARS", 200),
         llm_provider_label=settings.PHOENIX_LLM_PROVIDER.strip(),
         tiktoken_estimates=settings.PHOENIX_TIKTOKEN_ESTIMATE,
         instrument_langchain=settings.PHOENIX_LANGCHAIN_AUTO_INSTRUMENT,
@@ -113,7 +115,9 @@ def record_sufficiency_verdict(
 
 
 def record_tool_call(span: Span, record: ToolCallRecord) -> None:
-    """Map one ReAct/external tool call record onto its TOOL span."""
+    """Map one ReAct/external tool call record onto its TOOL span: the call's own latency (retries included) and the
+    agent step it ran in; calls with the same step number ran in parallel."""
+    set_attributes(span, {"app.tool.latency_ms": record.duration_ms, "app.tool.step": record.iteration})
     record_tool_result(
         span,
         output=record.output.content if record.output else None,
@@ -124,9 +128,23 @@ def record_tool_call(span: Span, record: ToolCallRecord) -> None:
     )
 
 
-def record_agent_result(span: Span, result: Any, *, exc: BaseException | None = None) -> None:
+def agent_span_input(task: Any) -> str:
+    """An agent span's input: its objective, plus the extra instruction that explains a repeated (re-fetch) attempt."""
+    if not task.extra_instruction:
+        return task.objective
+    return f"{task.objective}\n\nExtra instruction (attempt {task.attempt}):\n{task.extra_instruction}"
+
+
+def record_agent_result(
+    span: Span, result: Any, *, exc: BaseException | None = None, tool_latency_ms: int | None = None
+) -> None:
     """An agent's outcome on its AGENT span: what it hands on to the graph as output (status, findings, sources)
-    plus counts. A failed result (status error or an agent-level error) marks the span failed with the reason."""
+    plus counts. A failed result (status error or an agent-level error) marks the span failed with the reason.
+
+    Latency is never added up across calls. The agent span's own duration is the agent's wall-clock time;
+    app.agent.tool_latency_ms (measured by the caller, left out when not given) is the wall-clock time it spent
+    waiting on tool calls, so three parallel 20 s calls count 20 s, not 60 s. Each tool span keeps its own latency.
+    """
     failed = [record for record in result.tool_calls if not record.succeeded]
     set_attributes(
         span,
@@ -137,6 +155,7 @@ def record_agent_result(span: Span, result: Any, *, exc: BaseException | None = 
             "app.agent.tool_call_count": len(result.tool_calls),
             "app.agent.tool_failure_count": len(failed),
             "app.agent.source_count": len(result.sources),
+            "app.agent.tool_latency_ms": tool_latency_ms,
         },
     )
     output = {
@@ -146,7 +165,7 @@ def record_agent_result(span: Span, result: Any, *, exc: BaseException | None = 
         "failed_tools": [f"{record.tool_name}: {record.error}" for record in failed],
         "error": result.error,
     }
-    record_output(span, {key: value for key, value in output.items() if value})
+    record_output(span, {key: value for key, value in output.items() if value}, readable=True)
     if exc is None and result.status != AGENT_STATUS_ERROR and not result.error:
         return
     reason = exc or result.error or "; ".join(output["failed_tools"]) or "no result"

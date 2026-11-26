@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, AsyncIterator, Iterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 
@@ -24,7 +25,7 @@ _turn_identity: ContextVar[tuple[str, str]] = ContextVar("unique_turn_identity",
 
 
 @contextmanager
-def use_unique_identity(user_id: str, company_id: str) -> Iterator[None]:
+def use_unique_identity(user_id: str, company_id: str) -> Generator[None]:
     """Make every Unique LLM call inside the block act as this user/company; settings stay the fallback."""
     token = _turn_identity.set(((user_id or "").strip(), (company_id or "").strip()))
     try:
@@ -196,6 +197,15 @@ class UniqueAILLM:
                 }
         return None
 
+    @staticmethod
+    def _extract_finish_reason(payload: dict[str, Any]) -> str | None:
+        """Why the model stopped ("stop", "length", "tool_calls", ...), from the first choice in either spelling."""
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return None
+        reason = choices[0].get("finish_reason") or choices[0].get("finishReason")
+        return str(reason) if reason else None
+
     def _serialize_response_metadata(self, payload: Any) -> dict[str, Any]:
         usage = self._extract_usage(payload)
         metadata: dict[str, Any] = {}
@@ -211,6 +221,9 @@ class UniqueAILLM:
 
         if isinstance(raw_payload, dict):
             metadata["unique_response_keys"] = sorted(str(key) for key in raw_payload.keys())
+            finish_reason = self._extract_finish_reason(raw_payload)
+            if finish_reason:  # same key as LangChain's ChatOpenAI, so the LLM span reads both the same way
+                metadata["finish_reason"] = finish_reason
             if not usage:
                 for key in ("usage", "token_usage", "usage_metadata", "response_metadata"):
                     value = raw_payload.get(key)
@@ -247,7 +260,11 @@ class UniqueAILLM:
                 description = getattr(item, "description", "")
                 args_schema = getattr(item, "args_schema", None)
                 params: dict[str, Any] = {"type": "object", "properties": {}}
-                if args_schema is not None and hasattr(args_schema, "model_json_schema"):
+                if isinstance(args_schema, dict):
+                    # MCP tools carry the server's JSON schema as a plain dict: pass it on as is, so the model sees
+                    # every parameter, its type and format, and which ones are required.
+                    params = args_schema
+                elif args_schema is not None and hasattr(args_schema, "model_json_schema"):
                     try:
                         params = args_schema.model_json_schema()
                     except Exception:

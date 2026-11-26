@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
+from functools import partial
 
 from app.agents.agent_result import build_agent_result
 from app.agents.base import BaseAgent
 from app.components.react.models import ToolCallRecord
 from app.components.resilience import (
     CIRCUIT_OPEN,
+    TECHNICAL_ERROR_KINDS,
+    TIMED_OUT,
     CircuitOpenError,
     ErrorKind,
     RetryStats,
@@ -21,14 +23,30 @@ from app.components.resilience import (
 from app.config import settings
 from app.constants import ADMIN_EXTERNAL_TOOL_NAME, AGENT_ADMIN, AGENT_TERMINATED_SINGLE_CALL, AGENT_TO_NODE
 from app.schemas.agent_io import AgentResult, AgentTask
-from app.observability import Attr, start_agent_span, start_tool_span
-from app.services.observability import record_agent_result, record_tool_call
+from app.observability import Attr, record_retry, start_agent_span, start_tool_span
+from app.services.observability import agent_span_input, record_agent_result, record_tool_call
 from app.tools.base import ExternalAgentClient
 from app.tools.registry import get_tool_registry
 from app.utils.logger import logger, preview
+from app.utils.timeouts import node_timeout_seconds
 
 
 ADMIN_BREAKER_KEY = "external:admin_clm"
+# The CLM call as a tool in the OpenAI tool format, shown on its tool span (tool.description / tool.json_schema).
+_CLM_TOOL_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": ADMIN_EXTERNAL_TOOL_NAME,
+        "description": "Ask the CLM assistant in Unique an administrative question, in one call.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Standalone administrative question, no client data."}
+            },
+            "required": ["query"],
+        },
+    },
+}
 
 
 class AdminAgent(BaseAgent):
@@ -63,20 +81,19 @@ class AdminAgent(BaseAgent):
         )
         with start_agent_span(
             self.agent_id,
-            input_value=task.objective,
+            input_value=agent_span_input(task),
             graph_node=AGENT_TO_NODE.get(self.agent_id, self.agent_id),
             attributes={"app.agent.attempt": task.attempt, Attr.GRAPH_STAGE: task.stage},
         ) as agent_span:
-            with start_tool_span(ADMIN_EXTERNAL_TOOL_NAME, {"query": query}) as tool_span:
+            with start_tool_span(ADMIN_EXTERNAL_TOOL_NAME, {"query": query}, _CLM_TOOL_DEFINITION) as tool_span:
                 try:
                     if not breaker.allow():
                         raise breaker.unavailable_error()
-                    # The SDK poll gives up at ADMIN_AGENT_TIMEOUT_SECONDS; the outer limit is only a backstop. A
-                    # timeout is not retried (one wait can already take minutes); connection drops, 5xx and 429 are.
+                    # The CLM wait and the admin node share one limit (NODE_TIMEOUT_OVERRIDES["admin_agent"]); the
+                    # node's own limit is the backstop. A timeout is not retried (one wait can take minutes);
+                    # connection drops, 5xx and 429 are.
                     output = await retry_async(
-                        lambda: asyncio.wait_for(
-                            self.client.ask(query, task.metadata), timeout=settings.ADMIN_AGENT_TIMEOUT_SECONDS + 10
-                        ),
+                        lambda: self.client.ask(query, task.metadata),
                         max_retries=settings.ADMIN_AGENT_MAX_RETRIES,
                         base_delay=settings.TOOL_RETRY_BASE_DELAY,
                         max_delay=settings.TOOL_RETRY_MAX_DELAY,
@@ -84,13 +101,16 @@ class AdminAgent(BaseAgent):
                         retry_on_timeout=False,
                         label="admin CLM call",
                         stats=stats,
+                        on_retry=partial(record_retry, tool_span),  # why an attempt failed, before it is retried
                     )
                     breaker.record_success()
                 except Exception as exc:  # degrade to an error result so the sufficiency check can decide
                     kind = classify_error(exc)
                     error_kind = CIRCUIT_OPEN if isinstance(exc, CircuitOpenError) else kind.value
                     if is_timeout(exc):
-                        error = f"External agent timed out after {settings.ADMIN_AGENT_TIMEOUT_SECONDS:.0f}s."
+                        error_kind = TIMED_OUT
+                        limit = node_timeout_seconds(AGENT_TO_NODE[self.agent_id])
+                        error = f"External agent timed out after {limit:.0f}s."
                     else:
                         error = f"{type(exc).__name__}: {exc}"
                     if kind is ErrorKind.RETRYABLE and not isinstance(exc, CircuitOpenError):
@@ -116,9 +136,9 @@ class AdminAgent(BaseAgent):
                 terminated_reason=AGENT_TERMINATED_SINGLE_CALL,
                 iterations=1,
             )
-            record_agent_result(agent_span, result)
+            record_agent_result(agent_span, result, tool_latency_ms=record.duration_ms)  # its one call
         # Unexpected failures keep their traceback; expected ones (timeout, circuit open, retryable) do not.
-        expected = failure is None or isinstance(failure, CircuitOpenError) or error_kind == ErrorKind.RETRYABLE.value
+        expected = failure is None or error_kind in TECHNICAL_ERROR_KINDS
         (logger.info if failure is None else logger.warning)(
             "[ADMIN] run_completed status=%s attempt=%s duration_ms=%s clm_attempts=%s error_kind=%s sources=%s "
             "query=%s error=%s output=%s",

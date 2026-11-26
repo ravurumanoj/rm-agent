@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial
-from typing import Any, AsyncIterator, Callable, Iterator, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 
-from app.components.messages import extract_text
+from app.components.messages import extract_text, tool_definition
 from app.components.resilience import RetryStats, classify_error
 from app.config import settings
+from app.constants import LLM_PROVIDER_UNIQUE
 from app.services.llm_core import (
     ProviderUnavailableError,
     active_provider,
@@ -47,6 +49,13 @@ def token_usage(result: Any) -> dict[str, int] | None:
     return None
 
 
+def finish_reason(result: Any) -> str | None:
+    """Why the model stopped (e.g. "stop", "length", "tool_calls"), when the provider reports it."""
+    metadata = getattr(result, "response_metadata", None) or {}
+    reason = metadata.get("finish_reason") or metadata.get("stop_reason")
+    return str(reason) if reason else None
+
+
 def _fallback_note(next_model: str) -> str:
     return f"falling back to {next_model}" if next_model else "no fallback model left"
 
@@ -67,7 +76,7 @@ _requested_model: ContextVar[str] = ContextVar("llm_requested_model", default=""
 
 
 @contextmanager
-def use_primary_model(model: str) -> Iterator[None]:
+def use_primary_model(model: str) -> Generator[None]:
     """Make `model` the primary for every LLM call inside the block; the configured models stay as fallbacks."""
     token = _requested_model.set((model or "").strip())
     try:
@@ -93,6 +102,7 @@ class LLMRouter:
     ) -> None:
         self._models = list(models)
         self._bound_tools = list(bound_tools or [])
+        self._tool_definitions: list[dict[str, Any]] | None = None  # the bound tools for llm.tools, built once
         self._cache: dict[str, Any] = {}
         # Preferred provider; with pin_provider every model goes to it without a lookup.
         self._provider = (provider or settings.LLM_PROVIDER).strip().lower()
@@ -120,6 +130,13 @@ class LLMRouter:
             self._model_providers[model] = provider_for_model(model, self._provider)
         return self._model_providers[model]
 
+    def _traced_tools(self) -> list[dict[str, Any]]:
+        """The tools offered to the model in the OpenAI tool format, shown on each LLM span as llm.tools."""
+        if self._tool_definitions is None:
+            definitions = (tool_definition(tool) for tool in self._bound_tools)
+            self._tool_definitions = [definition for definition in definitions if definition]
+        return self._tool_definitions
+
     def _svc(self, model: str):
         if model not in self._cache:
             tools = self._bound_tools or None
@@ -140,6 +157,7 @@ class LLMRouter:
             model=model,
             provider=provider,
             messages=messages,
+            tools=self._traced_tools(),
             attributes={"app.llm.max_retries": self._max_retries, "app.llm.fallback_model": model != self._chain()[0]},
         ) as span:
             try:
@@ -164,7 +182,10 @@ class LLMRouter:
                 raise
             tool_calls = getattr(result, "tool_calls", None) or []
             usage = token_usage(result)
-            record_llm_response(span, output=result.content, usage=usage, messages=messages, tool_calls=tool_calls)
+            record_llm_response(
+                span, output=result.content, usage=usage, messages=messages, tool_calls=tool_calls,
+                finish_reason=finish_reason(result),
+            )
             set_attributes(span, {"app.llm.tool_call_count": len(tool_calls), Attr.RETRY_ATTEMPTS: stats.attempts or None})
             logger.info(
                 "[LLM] call_completed call=%s model=%s duration_ms=%s messages=%s tool_calls=%s tokens=%s output=%s",
@@ -209,6 +230,7 @@ class LLMRouter:
                     model=model,
                     provider=provider,
                     messages=messages,
+                    tools=self._traced_tools(),
                     attributes={"app.llm.stream": True, "app.llm.fallback_model": model != models[0]},
                 ) as span:
                     collected_chunks: list[str] = []
@@ -232,7 +254,10 @@ class LLMRouter:
                         raise
                     if collected_chunks:
                         text = "".join(collected_chunks)
-                        record_llm_response(span, output=text, usage=token_usage(chunk), messages=messages)
+                        record_llm_response(
+                            span, output=text, usage=token_usage(chunk), messages=messages,
+                            finish_reason=finish_reason(chunk),
+                        )
                         logger.info(
                             "[LLM] stream_completed call=%s model=%s duration_ms=%s fallback=%s output=%s",
                             current_llm_call_name() or "-", model, int((time.perf_counter() - started) * 1000),
@@ -252,6 +277,70 @@ class LLMRouter:
                 )
                 last_exc = exc
         raise last_exc or RuntimeError("All configured LLM models failed during streaming")
+
+    def native_stream_model(self) -> str:
+        """The model Unique can stream the answer with: the chain's first model when Unique serves it, else "".
+
+        LLMaaS models (and any other provider) return "", so their answers keep the normal call and the replay.
+        """
+        chain = self._chain()
+        if not chain:
+            return ""
+        model = chain[0]
+        return model if self._provider_for(model) == LLM_PROVIDER_UNIQUE else ""
+
+    async def stream_to_chat(
+        self,
+        messages: list[BaseMessage],
+        *,
+        chat: Any,
+        search_context: list[dict[str, Any]],
+        timeout_ms: int | None = None,
+    ) -> Any:
+        """Real streaming: Unique runs the primary model and streams its answer straight into the RM's message.
+
+        One attempt on the primary model only, no fallback chain here: the caller falls back to `ainvoke` (the full
+        chain, then the replay) when this raises. Traced like any other LLM call.
+        """
+        from app.services.unique_streaming import stream_final_answer  # lazy: keeps the router free of chat imports
+
+        model = self.native_stream_model()
+        if not model:
+            raise RuntimeError("native streaming needs a primary model served by Unique")
+        started = time.perf_counter()
+        with start_llm_span(
+            caller=current_llm_call_name(),
+            model=model,
+            provider=LLM_PROVIDER_UNIQUE,
+            messages=messages,
+            attributes={"app.llm.stream": True, "app.llm.native_stream": True,
+                        "app.llm.search_context_size": len(search_context)},
+        ) as span:
+            try:
+                result = await stream_final_answer(
+                    chat, messages, model=model, search_context=search_context, timeout_ms=timeout_ms
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[LLM] native_stream_failed call=%s model=%s duration_ms=%s error=%s: %s; answering with the "
+                    "normal call instead", current_llm_call_name() or "-", model,
+                    int((time.perf_counter() - started) * 1000), type(exc).__name__, exc,
+                )
+                _record_llm_failure(span, exc, model=model, provider=LLM_PROVIDER_UNIQUE,
+                                    then="answering with the normal call instead")
+                raise
+            record_llm_response(
+                span, output=result.original_text or result.rendered_text,
+                usage=normalize_token_usage(result.usage), messages=messages,
+            )
+            set_attributes(span, {"app.llm.native_stream.references": len(result.references),
+                                  "app.llm.native_stream.stopped_by_user": result.stopped_by_user})
+            logger.info(
+                "[LLM] native_stream_completed call=%s model=%s duration_ms=%s references=%s output=%s",
+                current_llm_call_name() or "-", model, int((time.perf_counter() - started) * 1000),
+                len(result.references), preview(result.original_text or result.rendered_text),
+            )
+            return result
 
     def invoke(self, messages: list[BaseMessage], **kwargs) -> AIMessage:
         try:

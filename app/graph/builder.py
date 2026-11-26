@@ -4,6 +4,10 @@ START -> orchestrator -> {direct_reply | safe_decline | ask_human | stage_dispat
 stage_dispatch -> (fan-out) {portfolio_agent | client_interaction_agent | admin_agent} -> stage_join
 stage_join -> stage_dispatch (next stage) | reduce_outputs -> sufficiency_check
 sufficiency_check -> orchestrator (replan / ask human) | final_agent -> END
+
+With PARALLEL_SUFFICIENCY_AND_FINAL on, the tail of the graph runs the check and the answer at the same time:
+reduce_outputs -> (fan-out) {sufficiency_check | final_draft} -> release_gate
+release_gate -> orchestrator (replan / ask human, draft discarded) | END (draft released) | final_agent (no draft)
 """
 
 from __future__ import annotations
@@ -19,22 +23,33 @@ from app.constants import (
     NODE_CLIENT_INTERACTION_AGENT,
     NODE_DIRECT_REPLY,
     NODE_FINAL_AGENT,
+    NODE_FINAL_DRAFT,
     NODE_ORCHESTRATOR,
     NODE_PORTFOLIO_AGENT,
     NODE_REDUCE_OUTPUTS,
+    NODE_RELEASE_GATE,
     NODE_SAFE_DECLINE,
     NODE_STAGE_DISPATCH,
     NODE_STAGE_JOIN,
     NODE_SUFFICIENCY,
+    PARALLEL_SUFFICIENCY_AND_FINAL,
 )
 from app.graph.dependencies import GraphDependencies
 from app.graph.edges import (
     fan_out_stage,
     route_after_orchestrator,
+    route_after_release_gate,
     route_after_stage_join,
     route_after_sufficiency,
 )
-from app.graph.nodes.answer_nodes import make_final_node, make_sufficiency_node, reduce_outputs_node
+from app.graph.resume import ENTRY_NODES, route_entry
+from app.graph.nodes.answer_nodes import (
+    make_final_draft_node,
+    make_final_node,
+    make_sufficiency_node,
+    reduce_outputs_node,
+    release_gate_node,
+)
 from app.graph.nodes.execution_nodes import make_agent_node, stage_dispatch_node, stage_join_node
 from app.graph.nodes.orchestrator_node import make_orchestrator_node
 from app.graph.nodes.terminal_nodes import ask_human_node, direct_reply_node, safe_decline_node
@@ -64,7 +79,9 @@ def build_graph(deps: GraphDependencies | None = None):
     graph.add_node(NODE_SUFFICIENCY, make_sufficiency_node(deps.sufficiency))
     graph.add_node(NODE_FINAL_AGENT, make_final_node(deps.final))
 
-    graph.add_edge(START, NODE_ORCHESTRATOR)
+    # A normal turn enters at the orchestrator; a turn restored from a checkpoint re-enters at the node it had
+    # reached, so the stages it already completed are not run again (see app/graph/resume.py).
+    graph.add_conditional_edges(START, route_entry, list(ENTRY_NODES))
     graph.add_conditional_edges(
         NODE_ORCHESTRATOR,
         route_after_orchestrator,
@@ -76,8 +93,21 @@ def build_graph(deps: GraphDependencies | None = None):
     graph.add_conditional_edges(
         NODE_STAGE_JOIN, route_after_stage_join, [NODE_STAGE_DISPATCH, NODE_REDUCE_OUTPUTS]
     )
-    graph.add_edge(NODE_REDUCE_OUTPUTS, NODE_SUFFICIENCY)
-    graph.add_conditional_edges(NODE_SUFFICIENCY, route_after_sufficiency, [NODE_ORCHESTRATOR, NODE_FINAL_AGENT])
+    if PARALLEL_SUFFICIENCY_AND_FINAL:
+        # Two plain edges out of reduce_outputs: LangGraph runs both nodes in the same super-step, and
+        # release_gate, having an edge from each, runs once both have finished.
+        graph.add_node(NODE_FINAL_DRAFT, make_final_draft_node(deps.final))
+        graph.add_node(NODE_RELEASE_GATE, release_gate_node)
+        graph.add_edge(NODE_REDUCE_OUTPUTS, NODE_SUFFICIENCY)
+        graph.add_edge(NODE_REDUCE_OUTPUTS, NODE_FINAL_DRAFT)
+        graph.add_edge(NODE_SUFFICIENCY, NODE_RELEASE_GATE)
+        graph.add_edge(NODE_FINAL_DRAFT, NODE_RELEASE_GATE)
+        graph.add_conditional_edges(
+            NODE_RELEASE_GATE, route_after_release_gate, [NODE_ORCHESTRATOR, NODE_FINAL_AGENT, END]
+        )
+    else:
+        graph.add_edge(NODE_REDUCE_OUTPUTS, NODE_SUFFICIENCY)
+        graph.add_conditional_edges(NODE_SUFFICIENCY, route_after_sufficiency, [NODE_ORCHESTRATOR, NODE_FINAL_AGENT])
 
     for terminal in (NODE_DIRECT_REPLY, NODE_SAFE_DECLINE, NODE_ASK_HUMAN, NODE_FINAL_AGENT):
         graph.add_edge(terminal, END)

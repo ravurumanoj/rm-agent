@@ -5,6 +5,7 @@ from __future__ import annotations
 from app.components.react.models import ReActStep, SourceItem, ToolCallRecord
 from app.constants import AGENT_STATUS_ERROR, AGENT_STATUS_NO_DATA, AGENT_STATUS_OK, AGENT_STATUS_PARTIAL
 from app.schemas.agent_io import AgentResult, AgentTask
+from app.services.citations import document_key
 
 
 def _status(records: list[ToolCallRecord], error: str | None) -> str:
@@ -31,10 +32,12 @@ def build_agent_result(
     iterations: int = 0,
     error: str | None = None,
 ) -> AgentResult:
+    # Keyed by document, not by chunk id, so a document returned as several passages counts once - the same
+    # identity the citation references use, so the sources reported here match the ones the RM ends up seeing.
     sources: dict[str, SourceItem] = {}
     for record in records:
         for source in record.output.sources if record.output else []:
-            sources.setdefault(source.source_id, source)
+            sources.setdefault(document_key(source.source_id, source.title, source.uri), source)
 
     return AgentResult(
         agent=task.agent,

@@ -12,9 +12,14 @@ from typing import Any
 
 from langchain_core.tools import BaseTool
 
+from app.components.messages import tool_definition
 from app.components.react.models import ReActConfig, ToolCallRecord, ToolOutput
 from app.components.resilience import (
+    AUTH_REQUIRED,
     CIRCUIT_OPEN,
+    TECHNICAL_ERROR_KINDS,
+    TIMED_OUT,
+    ConnectorAuthError,
     ErrorKind,
     RetryStats,
     classify_error,
@@ -49,8 +54,28 @@ def coerce_tool_output(raw: Any) -> ToolOutput:
     return ToolOutput(content=raw if isinstance(raw, str) else json.dumps(raw, default=str))
 
 
+def _normalize_arg(value: Any) -> Any:
+    """Canonical form of one argument, used only to compare calls; the tool still receives the original value.
+
+    Collapses the three ways a model writes the same call: padded strings, a number written as a number in one
+    call and as text in the next, and an optional argument sent as null or "" instead of being left out.
+    """
+    if isinstance(value, bool):  # before int: bool is an int subclass
+        return value
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _normalize_arg(item) for key, item in value.items() if item is not None and item != ""}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_arg(item) for item in value]  # order is kept: it can change what a tool returns
+    return value
+
+
 def _signature(name: str, args: dict[str, Any]) -> str:
-    return f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
+    """Identity of a call: the tool plus its meaningful arguments. Equal signatures return equal data."""
+    return f"{name}:{json.dumps(_normalize_arg(args), sort_keys=True, default=str)}"
 
 
 def _argument_hint(tool: BaseTool, *, max_chars: int = 1500) -> str:
@@ -75,8 +100,10 @@ async def _run_one(
     """
     name = str(call.get("name") or "")
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    call_id = str(call.get("id") or "") or None  # the model's tool_call id, which links the span to its LLM call
+    tool_span = config.tool_span
     async with semaphore:
-        with config.tool_span(name, args) if config.tool_span else nullcontext() as span:
+        with tool_span(name, args, tool_definition(tool_map.get(name)), call_id) if tool_span else nullcontext() as span:
             executed = await _execute_one(call, tool_map, iteration, config)
             if config.on_tool_result is not None and executed.record is not None:
                 config.on_tool_result(span, executed.record)
@@ -94,6 +121,12 @@ async def _execute_one(
     timeout = config.tool_timeout_seconds
 
     tool = tool_map.get(name)
+    metadata = (getattr(tool, "metadata", None) or {}) if tool is not None else {}
+    # A tool may name its own dependency (one MCP server) and say whether it is safe to retry; both default to the
+    # agent-level config, which treats every tool as one read-only server.
+    breaker_key = str(metadata.get("breaker_key") or config.breaker_key)
+    max_retries = config.max_retries if metadata.get("idempotent", True) else 0
+    connector = str(metadata.get("connector") or "")
     output: ToolOutput | None = None
     error: str | None = None
     error_kind: str | None = None
@@ -101,11 +134,11 @@ async def _execute_one(
     started = time.perf_counter()
     breaker = (
         get_circuit_breaker(
-            config.breaker_key,
+            breaker_key,
             failure_threshold=config.breaker_failure_threshold,
             cooldown_seconds=config.breaker_cooldown_seconds,
         )
-        if config.breaker_key
+        if breaker_key
         else None
     )
 
@@ -119,10 +152,10 @@ async def _execute_one(
             return coerce_tool_output(await asyncio.wait_for(tool.ainvoke(args), timeout))
 
         try:
-            # Tools only read data, so retrying a transient failure is idempotent and safe.
+            # Read-only tools: retrying a transient failure is idempotent and safe. Others are tried once.
             output = await retry_async(
                 _call,
-                max_retries=config.max_retries,
+                max_retries=max_retries,
                 base_delay=config.retry_base_delay,
                 max_delay=config.retry_max_delay,
                 jitter_ratio=config.retry_jitter_ratio,
@@ -130,14 +163,21 @@ async def _execute_one(
                 default_kind=ErrorKind.NON_RETRYABLE,  # unknown tool errors: let the model fix its arguments
                 label=f"tool {name}",
                 stats=stats,
+                on_retry=config.on_retry,
             )
+        except ConnectorAuthError as exc:  # only the RM can fix it: never retried (non-retryable), reported as such
+            error, error_kind = str(exc), AUTH_REQUIRED
+            connector = connector or exc.connector
         except Exception as exc:  # a tool failure must not abort the loop
             kind = classify_error(exc, default=ErrorKind.NON_RETRYABLE)
-            error = f"Tool timed out after {timeout:.0f}s." if is_timeout(exc) else f"{type(exc).__name__}: {exc}"
-            error_kind = kind.value
-        if breaker is not None:
+            timed_out = is_timeout(exc)
+            error = f"Tool timed out after {timeout:.0f}s." if timed_out else f"{type(exc).__name__}: {exc}"
+            error_kind = TIMED_OUT if timed_out else kind.value
+        # A missing connection says nothing about the server's health, so it neither opens nor closes the breaker.
+        if breaker is not None and error_kind != AUTH_REQUIRED:
             # Only technical failures count against the server; a rejected request proves it is reachable.
-            breaker.record_failure() if error_kind == ErrorKind.RETRYABLE.value else breaker.record_success()
+            technical = error_kind in (ErrorKind.RETRYABLE.value, TIMED_OUT)
+            breaker.record_failure() if technical else breaker.record_success()
     duration_ms = int((time.perf_counter() - started) * 1000)
 
     if error:
@@ -160,6 +200,7 @@ async def _execute_one(
         error_kind=error_kind,
         attempts=max(1, stats.attempts),
         duration_ms=duration_ms,
+        connector=connector,
     )
     if output is None:
         return ExecutedCall(call_id, _error_observation(name, tool, error or "", error_kind, stats.attempts), record)
@@ -171,7 +212,13 @@ async def _execute_one(
 
 def _error_observation(name: str, tool: BaseTool | None, error: str, error_kind: str | None, attempts: int) -> str:
     """Tell the model whether to fix its call or to stop and report the data as unavailable."""
-    if error_kind in (ErrorKind.RETRYABLE.value, CIRCUIT_OPEN):
+    if error_kind == AUTH_REQUIRED:
+        return (
+            f"ERROR (connector not connected): {error}\n"
+            "Do not call any tool of this connector again in this run. In your final message, list under "
+            "\"Not found:\" the data that needs this connector and say that the connector is not connected."
+        )
+    if error_kind in TECHNICAL_ERROR_KINDS:
         tried = f" after {attempts} attempts" if attempts > 1 else ""
         return (
             f"ERROR (temporarily unavailable{tried}): {error}\n"

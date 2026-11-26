@@ -21,6 +21,13 @@ class AgentTask(BaseModel):
         default="", description="Orchestrator's summary of the earlier conversation relevant to this request."
     )
     entities: ExtractedEntities = Field(default_factory=ExtractedEntities, description="Scoping entities.")
+    client_contacts: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Account ID -> the client email addresses on file for this RM. The only source of an address for a "
+            "mailbox search; an account that is absent has none, and no address may be guessed for it."
+        ),
+    )
     handoff_context: str = Field(
         default="",
         description="Findings from other agents the task may build on. Empty when nothing precedes this step.",
@@ -29,6 +36,13 @@ class AgentTask(BaseModel):
     attempt: int = Field(default=1, ge=1, description="1 for the first pass, incremented on each re-fetch.")
     stage: int = Field(default=1, ge=1, description="Plan stage the task runs in (1-based); a stage's tasks run in parallel.")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Request metadata such as client_id.")
+    mcp_servers: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "MCP servers and tools Unique resolved for the turn (payload.mcpServers), as kept in the graph state. "
+            "The agent's tool provider picks the servers bound to the agent from it."
+        ),
+    )
 
 
 class AgentResult(BaseModel):

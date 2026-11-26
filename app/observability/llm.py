@@ -4,24 +4,38 @@
         reply = await client.ainvoke(messages)
         record_llm_response(span, output=reply.content, usage=normalize_token_usage(reply.usage), messages=messages)
 
-Arize AX prices a span by matching llm.model_name (and llm.provider, if the cost config sets one) and multiplying
-llm.token_count.prompt / .completion. When a provider returns no usage, counts are estimated and flagged with
-app.token_count.estimated so real and estimated costs can be told apart.
+Arize AX prices every LLM span by matching llm.model_name (and llm.provider, if the cost config sets one) and
+multiplying llm.token_count.prompt / .completion, then adds the spans up per trace; token counts on other spans are
+not priced. When a provider returns no usage, counts are estimated and flagged with app.token_count.estimated so
+real and estimated costs can be told apart. The span also carries llm.system, the tools offered to the model
+(llm.tools, which Arize AX tool-calling evals read) and llm.finish_reason when the provider reports it.
+
+Every call's counts are also added to the open token totals (usage.py), e.g. the query's root span. Inside
+quiet_llm_spans() calls record content-free spans: model, tokens and latency, but no prompt or reply.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
-from openinference.instrumentation import get_llm_attributes, get_llm_token_count_attributes
+from openinference.instrumentation import (
+    get_llm_attributes,
+    get_llm_token_count_attributes,
+    infer_llm_system_from_model_name,
+)
+from openinference.semconv.trace import SpanAttributes
 from opentelemetry.trace import Span
 
+from app.observability.content import capture_content, content_value
 from app.observability.conventions import Attr, SpanKind, SpanName
 from app.observability.setup import get_config
-from app.observability.spans import capture_content, record_output, set_attributes, start_span
+from app.observability.spans import _describe, record_output, set_attributes, start_span
+from app.observability.usage import add_failure_reason, add_token_usage
 
 # Message.type of LangChain messages -> OpenInference role
 _ROLE_BY_TYPE = {"system": "system", "human": "user", "ai": "assistant", "tool": "tool"}
@@ -30,6 +44,24 @@ _ROLE_BY_TYPE = {"system": "system", "human": "user", "ai": "assistant", "tool":
 _PROMPT_KEYS = ("prompt_tokens", "input_tokens", "promptTokens", "inputTokens", "prompt")
 _COMPLETION_KEYS = ("completion_tokens", "output_tokens", "completionTokens", "outputTokens", "completion")
 _TOTAL_KEYS = ("total_tokens", "totalTokens", "total")
+
+_quiet: ContextVar[bool] = ContextVar("observability_quiet_llm_spans", default=False)
+
+
+@contextmanager
+def quiet_llm_spans() -> Generator[None]:
+    """LLM calls inside the block record content-free spans: model, provider, token counts and latency (what Arize AX
+    prices and times) but no prompt, reply or messages, e.g. the many internal calls of one map-reduce step, whose
+    data is not traced. Their tokens count toward the open totals and the reasons of failed calls also go to the
+    innermost one."""
+    token = _quiet.set(True)
+    try:
+        yield
+    finally:
+        try:
+            _quiet.reset(token)
+        except ValueError:  # closed from another context: nothing to restore
+            pass
 
 
 def message_text(content: Any) -> str:
@@ -48,10 +80,7 @@ def to_openinference_messages(messages: Sequence[Any]) -> list[dict[str, Any]]:
         if isinstance(message, Mapping):
             converted.append({"role": str(message.get("role", "user")), "content": message_text(message.get("content"))})
             continue
-        item: dict[str, Any] = {
-            "role": _ROLE_BY_TYPE.get(getattr(message, "type", ""), "user"),
-            "content": message_text(getattr(message, "content", "")),
-        }
+        item: dict[str, Any] = {"role": _role(message), "content": message_text(getattr(message, "content", ""))}
         if getattr(message, "tool_calls", None):
             item["tool_calls"] = to_openinference_tool_calls(message.tool_calls)
         if getattr(message, "tool_call_id", None):
@@ -99,16 +128,23 @@ def start_llm_span(
     model: str,
     provider: str,
     messages: Sequence[Any],
+    tools: Sequence[Mapping[str, Any]] | None = None,
     invocation_parameters: Mapping[str, Any] | None = None,
     attributes: Mapping[str, Any] | None = None,
-) -> Iterator[Span]:
-    """The LLM span for one model call, named llm.<caller> (e.g. llm.portfolio_agent.step_2)."""
+) -> Generator[Span]:
+    """The LLM span for one model call, named llm.<caller> (e.g. llm.portfolio_agent.step_2). tools are the tools
+    offered to the model, in the OpenAI tool format (llm.tools). Its input.value is the task (_task_text), the whole
+    conversation is llm.input_messages, both as the content mode allows (content.py: never in "off" or "partial",
+    trimmed in "short"). Inside quiet_llm_spans() it records no content."""
+    quiet = _quiet.get()
     caller = caller or "call"
     llm_attributes = get_llm_attributes(
         provider=get_config().llm_provider_label or provider,
+        system=infer_llm_system_from_model_name(model),
         model_name=model,
         invocation_parameters={"model": model, **(invocation_parameters or {})},
-        input_messages=to_openinference_messages(messages) if capture_content() else None,
+        input_messages=content_value(to_openinference_messages(messages)) if capture_content() and not quiet else None,
+        tools=_llm_tools(tools),
     )
     with start_span(
         SpanName.llm(caller),
@@ -120,9 +156,14 @@ def start_llm_span(
             Attr.METADATA: {"llm_call": caller, "graph_node": caller.split(".", 1)[0]},
             **(attributes or {}),
         },
-        input_value=message_text(_content(messages[-1])) if messages else None,
+        input_value=_task_text(messages) if not quiet else None,
     ) as span:
-        yield span
+        try:
+            yield span
+        except Exception as exc:
+            if quiet:  # the step around quiet calls lists why its calls failed
+                add_failure_reason(_describe(exc)[:300])
+            raise
 
 
 def record_llm_response(
@@ -132,25 +173,64 @@ def record_llm_response(
     usage: Mapping[str, int] | None = None,
     messages: Sequence[Any] | None = None,
     tool_calls: Sequence[Any] | None = None,
+    finish_reason: str | None = None,
 ) -> None:
-    """Response text, the tool calls it asked for, and token counts; with no usage but the prompt messages given,
-    counts are estimated. A reply that only calls tools has no text, so its output is the calls."""
+    """Response text, the tool calls it asked for, why the model stopped (llm.finish_reason, e.g. "stop" or
+    "length") and token counts; with no usage but the prompt messages given, counts are estimated. A reply that only
+    calls tools has no text, so its output is the calls. The counts are also added to the open token totals (e.g.
+    the query's). Inside quiet_llm_spans() only the counts and the finish reason are recorded."""
     text = message_text(output)
     calls = to_openinference_tool_calls(tool_calls or [])
     completion = text or (json.dumps(calls, default=str) if calls else "")
     estimated = usage is None and messages is not None
     counts = dict(usage) if usage else (estimate_token_usage(messages, completion) if estimated else None)
+    add_token_usage(counts, estimated=estimated)
 
-    record_output(span, text or ({"tool_calls": calls} if calls else text))
-    if capture_content():
-        reply = {"role": "assistant", "content": text, **({"tool_calls": calls} if calls else {})}
-        set_attributes(span, get_llm_attributes(output_messages=[reply]))
+    set_attributes(span, {SpanAttributes.LLM_FINISH_REASON: finish_reason or None})
     if counts:
         set_attributes(span, {**get_llm_token_count_attributes(counts), Attr.TOKENS_ESTIMATED: estimated})
+    if _quiet.get():
+        return
+    record_output(span, text or ({"tool_calls": calls} if calls else text))
+    reply = content_value({"role": "assistant", "content": text, **({"tool_calls": calls} if calls else {})})
+    if reply is not None:
+        set_attributes(span, get_llm_attributes(output_messages=[reply]))
+
+
+def _llm_tools(definitions: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]] | None:
+    """Tool definitions in the OpenAI tool format as OpenInference tools (llm.tools.N.tool.json_schema / name /
+    description)."""
+    tools = [
+        {
+            "json_schema": dict(definition),
+            "name": (definition.get("function") or {}).get("name"),
+            "description": (definition.get("function") or {}).get("description"),
+        }
+        for definition in definitions or ()
+        if isinstance(definition, Mapping)
+    ]
+    return tools or None
 
 
 def _content(message: Any) -> Any:
     return message.get("content") if isinstance(message, Mapping) else getattr(message, "content", "")
+
+
+def _role(message: Any) -> str:
+    """OpenInference role of a LangChain message or a {"role", "content"} dict."""
+    if isinstance(message, Mapping):
+        return str(message.get("role", "user"))
+    return _ROLE_BY_TYPE.get(getattr(message, "type", ""), "user")
+
+
+def _task_text(messages: Sequence[Any]) -> str | None:
+    """What the call works on, as the LLM span's input.value (Arize AX evals read it as the question): the first user
+    message. Later user messages are follow-up instructions (a forced summary, a regenerate request) and the last
+    message of an agent step is a tool result. Without a user message, the last message; None without messages."""
+    if not messages:
+        return None
+    task = next((message for message in messages if _role(message) == "user"), messages[-1])
+    return message_text(_content(task))
 
 
 @lru_cache(maxsize=1)

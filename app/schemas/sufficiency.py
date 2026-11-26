@@ -7,6 +7,7 @@ from typing import Literal, get_args
 from pydantic import BaseModel, Field, model_validator
 
 from app.constants import (
+    GUARDRAIL_CATEGORIES,
     VERDICT_ASK_HUMAN,
     VERDICT_PARTIAL,
     VERDICT_REPLAN,
@@ -15,8 +16,17 @@ from app.constants import (
 from app.schemas.orchestrator import AgentId
 
 VerdictType = Literal["sufficient", "replan", "ask_human", "partial"]
+GuardrailCategory = Literal[
+    "advice",
+    "compliance_decision",
+    "excluded_channel",
+    "non_entitled",
+    "outside_information",
+    "unlabelled_calculation",
+]
 
 assert set(get_args(VerdictType)) == {VERDICT_SUFFICIENT, VERDICT_REPLAN, VERDICT_ASK_HUMAN, VERDICT_PARTIAL}
+assert set(get_args(GuardrailCategory)) == set(GUARDRAIL_CATEGORIES), "GuardrailCategory must match constants"
 
 
 class AgentAssessment(BaseModel):
@@ -40,8 +50,14 @@ class RefetchInstruction(BaseModel):
     """Structured instruction telling the orchestrator what to re-fetch and from whom."""
 
     agent: AgentId = Field(..., description="Agent that must run again.")
-    missing_information: str = Field(..., description="Exactly which information is missing or unusable.")
-    instruction: str = Field(..., description="Concrete guidance for the agent on how to obtain it.")
+    missing_information: str = Field(..., description="Exactly which information is missing, in the RM's terms.")
+    instruction: str = Field(
+        ...,
+        description=(
+            "The corrected objective in full: what to retrieve, for which client and exactly which portfolio IDs, "
+            "over which period, and the result expected."
+        ),
+    )
     suggested_tools: list[str] = Field(
         default_factory=list,
         description="Names of tools worth calling, only if known from the agent's previous tool calls.",
@@ -77,12 +93,23 @@ class SufficiencyVerdict(BaseModel):
             "information, unlabelled calculated content."
         ),
     )
+    guardrail_categories: list[GuardrailCategory] = Field(
+        default_factory=list,
+        description=(
+            "The kinds of problem in guardrail_issues, de-duplicated: advice (advice or a recommendation), "
+            "compliance_decision (a compliance or suitability judgement), excluded_channel (chat or in-person "
+            "meetings), non_entitled (records outside the request's scope or the RM's entitlement), "
+            "outside_information (not grounded in the retrieved evidence), unlabelled_calculation (a derived "
+            "figure presented as retrieved). Empty when guardrail_issues is empty."
+        ),
+    )
     verdict: VerdictType = Field(
         ...,
         description=(
-            "ask_human: only the RM can supply what is missing. replan: another bounded retrieval round can fix the "
-            "gaps. partial: answer with the gaps disclosed; retrieving again cannot help. sufficient: every part "
-            "of the request is covered by grounded, cited evidence."
+            "ask_human: only the RM can supply what is missing. replan: the request was misread, so another round "
+            "with corrected objectives can fill the gaps (never for failed lookups). partial: answer with the gaps "
+            "disclosed; retrieving again cannot help, including every failed lookup. sufficient: every part of the "
+            "request is covered by grounded, cited evidence."
         ),
     )
     refetch_instructions: list[RefetchInstruction] = Field(

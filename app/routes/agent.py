@@ -1,15 +1,18 @@
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 from langchain_core.messages import HumanMessage
 from starlette.responses import StreamingResponse
-from sqlalchemy.orm import Session
 
 from app.components.messages import extract_text
 from app.config import settings
 from app.graph.runner import run_turn
-from app.db.session import get_db
-from app.constants import LLM_PROVIDER_ORDER, LLM_PROVIDER_UNIQUE, SSE_RESPONSE_HEADERS
+from app.constants import (
+    ENTRYPOINT_AGENT_CHAT,
+    LLM_PROVIDER_ORDER,
+    LLM_PROVIDER_UNIQUE,
+    SSE_RESPONSE_HEADERS,
+)
 from app.schemas.agent import (
     ChatRequest,
     ChatResponse,
@@ -19,7 +22,6 @@ from app.schemas.agent import (
     ProviderModel,
     ProviderModels,
 )
-from app.services.audit import record_event
 from app.services.llm_core import active_provider, provider_for_model
 from app.services.llm_router import get_llm
 from app.services.streaming import stream_chat_events
@@ -31,7 +33,7 @@ router = APIRouter(prefix="/agent", tags=["Agent"])
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest, db: Session | None = Depends(get_db)) -> ChatResponse:
+async def chat(request: ChatRequest) -> ChatResponse:
     """Single-turn entry point into the LangGraph agent: one trace per request, rooted here (not the HTTP span)."""
     user_id = str((request.metadata or {}).get("user_id") or "")
     with query_context(session_id=request.session_id, user_id=user_id), start_trace(
@@ -40,23 +42,21 @@ async def chat(request: ChatRequest, db: Session | None = Depends(get_db)) -> Ch
     ) as span:
         started = time.perf_counter()
         effective_metadata = request.metadata
-        record_event(db, session_id=request.session_id, event="chat_request")
         try:
             result = await run_turn(
                 session_id=request.session_id,
                 message=request.message,
                 metadata=effective_metadata,
                 tool_outputs=request.tool_outputs,
+                entrypoint=ENTRYPOINT_AGENT_CHAT,
             )
         except Exception as exc:
-            record_event(db, session_id=request.session_id, event="chat_failure")
             logger.exception(
                 "[API] chat_failed status=500 session_id=%s duration_ms=%s message=%s",
                 request.session_id, int((time.perf_counter() - started) * 1000), preview(request.message),
             )
             record_failure(span, exc, where="turn failed; the API answers 500")
             raise
-        record_event(db, session_id=request.session_id, event="chat_response")
         logger.info(
             "[API] chat_completed status=200 session_id=%s duration_ms=%s citations=%s evaluations=%s message=%s reply=%s",
             request.session_id, int((time.perf_counter() - started) * 1000), len(result.citations),
@@ -76,13 +76,12 @@ async def chat(request: ChatRequest, db: Session | None = Depends(get_db)) -> Ch
     summary="Stream the agent response via Server-Sent Events.",
     response_description="text/event-stream with step/token/done/error event envelopes",
 )
-async def stream_chat(request: ChatRequest, db: Session | None = Depends(get_db)) -> StreamingResponse:
+async def stream_chat(request: ChatRequest) -> StreamingResponse:
     """SSE stream endpoint aligned with wealth app local testing pattern.
 
     Traced inside the stream (stream_chat_events opens the root span), since the turn runs after this returns.
     """
     logger.debug("[API] stream_accepted session_id=%s message=%s", request.session_id, preview(request.message))
-    record_event(db, session_id=request.session_id, event="chat_stream_request")
     return StreamingResponse(
         stream_chat_events(
             session_id=request.session_id,

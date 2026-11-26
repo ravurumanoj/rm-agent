@@ -25,6 +25,8 @@ from app.routes.agent import router as agent_router
 from app.routes.webhook import router as webhook_router
 from app.services.network import configure_network_environment
 from app.services.observability import configure_observability, shutdown_observability
+from app.services.recovery import start_recovery_sweeper
+from app.services.retention import start_retention_sweeper
 from app.services.sse_listener import start_sse_listener
 from app.utils.logger import configure_logging, logger, reset_correlation_id, set_correlation_id
 
@@ -32,12 +34,25 @@ from app.utils.logger import configure_logging, logger, reset_correlation_id, se
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     sse_task: asyncio.Task | None = None
+    # Background workers that must be stopped on shutdown, alongside the SSE listener.
+    workers: list[asyncio.Task] = []
+
+    def _log_task_result(name: str):
+        def _done(task: asyncio.Task) -> None:
+            with contextlib.suppress(asyncio.CancelledError):
+                exc = task.exception()
+                if exc is not None:
+                    logger.error("[STARTUP] %s_crashed error=%s: %s", name, type(exc).__name__, exc, exc_info=exc)
+
+        return _done
 
     def _log_sse_task_result(task: asyncio.Task) -> None:
-        with contextlib.suppress(asyncio.CancelledError):
-            exc = task.exception()
-            if exc is not None:
-                logger.error("[STARTUP] sse_listener_crashed error=%s: %s", type(exc).__name__, exc, exc_info=exc)
+        _log_task_result("sse_listener")(task)
+
+    def _start_worker(name: str, coro) -> None:
+        task = asyncio.create_task(coro, name=name)
+        task.add_done_callback(_log_task_result(name))
+        workers.append(task)
 
     net = configure_network_environment()
     configure_observability()
@@ -80,6 +95,14 @@ async def _lifespan(app: FastAPI):
             raise RuntimeError("Database startup dependency failed") from exc
         logger.error("[STARTUP] database_init_failed required=false error=%s; starting in degraded mode", exc)
 
+    if settings.POSTGRES_ENABLED:
+        # Both sweep once on entry and then on their own interval. They handle their own errors, so a database
+        # that is down only means the next pass does the work.
+        _start_worker("retention_sweeper", start_retention_sweeper())
+        _start_worker("recovery_sweeper", start_recovery_sweeper())
+    else:
+        logger.info("[STARTUP] retention_and_recovery_disabled reason=POSTGRES_ENABLED=false")
+
     if settings.SSE_ENABLED:
         webhook_url = settings.SSE_WEBHOOK_URL.strip()
         if webhook_url:
@@ -101,8 +124,16 @@ async def _lifespan(app: FastAPI):
             sse_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await sse_task
+        for worker in workers:
+            worker.cancel()
+        for worker in workers:
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
         shutdown_observability()
-        logger.info("[SHUTDOWN] completed sse_listener_stopped=%s spans_flushed=true", sse_task is not None)
+        logger.info(
+            "[SHUTDOWN] completed sse_listener_stopped=%s workers_stopped=%s spans_flushed=true",
+            sse_task is not None, len(workers),
+        )
 
 
 def _validate_cors(origins: list[str]) -> list[str]:
