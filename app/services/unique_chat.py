@@ -267,6 +267,7 @@ class StepLogger:
         """Close the step; text, when given, replaces the step text with what the step did. status overrides failed."""
         _, log_id = self._running.pop(key, ("", None))
         if log_id is None:
+            logger.debug("[UNIQUE] step_not_closed key=%s; it was never shown (steps off, or its create failed)", key)
             return
         params: dict[str, Any] = {"status": status or (STEP_FAILED if failed else STEP_COMPLETED)}
         if text:
@@ -274,6 +275,10 @@ class StepLogger:
         try:
             await configure_unique_sdk().MessageLog.update_async(
                 **self._ctx.identity, message_log_id=log_id, **params
+            )
+            logger.debug(
+                "[UNIQUE] step_closed key=%s status=%s log_id=%s still_open=%s",
+                key, params["status"], log_id, sorted(self._running),
             )
         except Exception:
             logger.warning("[UNIQUE] step finish failed key=%s", key, exc_info=True)
@@ -293,11 +298,18 @@ class StepLogger:
     async def _create(self, key: str, text: str, status: str) -> str | None:
         """Show a new step; returns its MessageLog id, or None when steps are off or the call failed."""
         if not self.enabled:
+            logger.debug(
+                "[UNIQUE] step_skipped key=%s status=%s reason=%s",
+                key, status, "steps_disabled" if not settings.UNIQUE_STEPS_ENABLED else "no_assistant_message",
+            )
             return None
         self._order += 1
         try:
             log = await configure_unique_sdk().MessageLog.create_async(
                 **self._ctx.identity, messageId=self._ctx.message_id, text=text, status=status, order=self._order
+            )
+            logger.debug(
+                "[UNIQUE] step_shown key=%s status=%s order=%s log_id=%s", key, status, self._order, log.id
             )
             return log.id
         except Exception:

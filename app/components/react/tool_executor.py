@@ -17,9 +17,11 @@ from app.components.react.models import ReActConfig, ToolCallRecord, ToolOutput
 from app.components.resilience import (
     AUTH_REQUIRED,
     CIRCUIT_OPEN,
+    ENTITLEMENT_DENIED,
     TECHNICAL_ERROR_KINDS,
     TIMED_OUT,
     ConnectorAuthError,
+    EntitlementError,
     ErrorKind,
     RetryStats,
     classify_error,
@@ -168,12 +170,16 @@ async def _execute_one(
         except ConnectorAuthError as exc:  # only the RM can fix it: never retried (non-retryable), reported as such
             error, error_kind = str(exc), AUTH_REQUIRED
             connector = connector or exc.connector
+        except EntitlementError as exc:  # the source works and withholds the data: retrying changes nothing
+            error, error_kind = str(exc), ENTITLEMENT_DENIED
+            connector = connector or exc.connector
         except Exception as exc:  # a tool failure must not abort the loop
             kind = classify_error(exc, default=ErrorKind.NON_RETRYABLE)
             timed_out = is_timeout(exc)
             error = f"Tool timed out after {timeout:.0f}s." if timed_out else f"{type(exc).__name__}: {exc}"
             error_kind = TIMED_OUT if timed_out else kind.value
         # A missing connection says nothing about the server's health, so it neither opens nor closes the breaker.
+        # A withheld record does say the server is reachable, so it is left to the success branch below.
         if breaker is not None and error_kind != AUTH_REQUIRED:
             # Only technical failures count against the server; a rejected request proves it is reachable.
             technical = error_kind in (ErrorKind.RETRYABLE.value, TIMED_OUT)
@@ -217,6 +223,14 @@ def _error_observation(name: str, tool: BaseTool | None, error: str, error_kind:
             f"ERROR (connector not connected): {error}\n"
             "Do not call any tool of this connector again in this run. In your final message, list under "
             "\"Not found:\" the data that needs this connector and say that the connector is not connected."
+        )
+    if error_kind == ENTITLEMENT_DENIED:
+        return (
+            f"ERROR (data not available to this user): {error}\n"
+            "The source is working; it will not return these records for this user. Do not call it again for "
+            "the same records, and do not try other arguments to get at them. In your final message, list them "
+            "under \"Not found:\" and say they are not available to this user. Never say the connector is not "
+            "connected and never suggest connecting anything: that is a different problem and would mislead."
         )
     if error_kind in TECHNICAL_ERROR_KINDS:
         tried = f" after {attempts} attempts" if attempts > 1 else ""

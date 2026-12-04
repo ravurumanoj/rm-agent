@@ -13,7 +13,12 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from app.components.messages import extract_text, tool_definition
 from app.components.resilience import RetryStats, classify_error
 from app.config import settings
-from app.constants import LLM_PROVIDER_UNIQUE
+from app.constants import (
+    LLM_CALL_DEADLINE_RESERVE_SECONDS,
+    LLM_CALL_MIN_TIMEOUT_SECONDS,
+    LLM_CALL_TIMEOUT_SECONDS,
+    LLM_PROVIDER_UNIQUE,
+)
 from app.services.llm_core import (
     ProviderUnavailableError,
     active_provider,
@@ -37,6 +42,7 @@ from app.observability import (
     start_llm_span,
 )
 from app.utils.logger import logger, preview
+from app.utils.timeouts import remaining_seconds
 
 
 def token_usage(result: Any) -> dict[str, int] | None:
@@ -58,6 +64,20 @@ def finish_reason(result: Any) -> str | None:
 
 def _fallback_note(next_model: str) -> str:
     return f"falling back to {next_model}" if next_model else "no fallback model left"
+
+
+def call_timeout() -> float:
+    """How long one LLM call may take: its own limit, or what is left of the live deadline when that is sooner.
+
+    Which of the two ends the call decides what survives it. A timeout here is an ordinary failure: the retry
+    and the fallback chain both see it, and the step keeps whatever it had already gathered. The node's own
+    deadline instead cancels the step outright — CancelledError is a BaseException, so nothing retries it,
+    nothing falls back, and the agent node's fallback reports that none of its data is available.
+    """
+    left = remaining_seconds(reserve=LLM_CALL_DEADLINE_RESERVE_SECONDS)
+    if left is None:  # no deadline set (the REST entrypoints open none)
+        return LLM_CALL_TIMEOUT_SECONDS
+    return max(LLM_CALL_MIN_TIMEOUT_SECONDS, min(LLM_CALL_TIMEOUT_SECONDS, left))
 
 
 def _record_llm_failure(span: Any, exc: Exception, *, model: str, provider: str, then: str, attempts: int = 0) -> None:
@@ -83,6 +103,14 @@ def use_primary_model(model: str) -> Generator[None]:
         yield
     finally:
         _requested_model.reset(token)
+
+
+def requested_model() -> str:
+    """The model the RM picked for this turn, or "" when they picked none.
+
+    For callers that do not go through the router: the admin agent forwards it to the CLM assistant.
+    """
+    return _requested_model.get()
 
 
 class LLMRouter:
@@ -160,13 +188,25 @@ class LLMRouter:
             tools=self._traced_tools(),
             attributes={"app.llm.max_retries": self._max_retries, "app.llm.fallback_model": model != self._chain()[0]},
         ) as span:
+            # Every attempt is bounded (see call_timeout): without this the only thing that ends a call that
+            # never comes back is the node or turn deadline, which arrives as a cancellation — a BaseException,
+            # so it is not retried here, does not fall back to the next model, and takes the whole step down.
+            timeout = call_timeout()
+            # A call that never returns otherwise leaves nothing in the log at all: this is the line that says
+            # which model a turn is stuck waiting on, and how long it may wait.
+            logger.debug(
+                "[LLM] call_started call=%s model=%s provider=%s messages=%s tools=%s max_retries=%s timeout_s=%.0f",
+                current_llm_call_name() or "-", model, provider, len(messages), len(self._bound_tools),
+                self._max_retries, timeout,
+            )
             try:
                 svc = self._svc(model)  # inside the span, so a client that cannot be built is a traced failure too
+                bounded = lambda: asyncio.wait_for(svc.ainvoke(messages, **kwargs), timeout)
                 if getattr(svc, "HANDLES_OWN_RETRY", False):
-                    result = await svc.ainvoke(messages, **kwargs)
+                    result = await bounded()
                 else:
                     result = await invoke_with_retry(
-                        lambda: svc.ainvoke(messages, **kwargs),
+                        bounded,
                         max_retries=self._max_retries,
                         base_delay=self._base_delay,
                         backoff_multiplier=self._backoff_multiplier,
@@ -174,6 +214,9 @@ class LLMRouter:
                         provider_name=model,
                         stats=stats,
                         on_retry=partial(record_retry, span),
+                        # A model that has not answered in LLM_CALL_TIMEOUT_SECONDS will not answer the identical
+                        # prompt any faster; the next model is the better use of what time is left.
+                        retry_on_timeout=False,
                     )
             except Exception as exc:
                 _record_llm_failure(
@@ -184,7 +227,7 @@ class LLMRouter:
             usage = token_usage(result)
             record_llm_response(
                 span, output=result.content, usage=usage, messages=messages, tool_calls=tool_calls,
-                finish_reason=finish_reason(result),
+                finish_reason=finish_reason(result), model=model,
             )
             set_attributes(span, {"app.llm.tool_call_count": len(tool_calls), Attr.RETRY_ATTEMPTS: stats.attempts or None})
             logger.info(
@@ -234,6 +277,10 @@ class LLMRouter:
                     attributes={"app.llm.stream": True, "app.llm.fallback_model": model != models[0]},
                 ) as span:
                     collected_chunks: list[str] = []
+                    logger.debug(
+                        "[LLM] stream_started call=%s model=%s provider=%s messages=%s fallback=%s",
+                        current_llm_call_name() or "-", model, provider, len(messages), model != models[0],
+                    )
                     try:
                         async for chunk in self._svc(model).astream(messages, **kwargs):
                             content = getattr(chunk, "content", "")
@@ -256,7 +303,7 @@ class LLMRouter:
                         text = "".join(collected_chunks)
                         record_llm_response(
                             span, output=text, usage=token_usage(chunk), messages=messages,
-                            finish_reason=finish_reason(chunk),
+                            finish_reason=finish_reason(chunk), model=model,
                         )
                         logger.info(
                             "[LLM] stream_completed call=%s model=%s duration_ms=%s fallback=%s output=%s",
@@ -331,7 +378,7 @@ class LLMRouter:
                 raise
             record_llm_response(
                 span, output=result.original_text or result.rendered_text,
-                usage=normalize_token_usage(result.usage), messages=messages,
+                usage=normalize_token_usage(result.usage), messages=messages, model=model,
             )
             set_attributes(span, {"app.llm.native_stream.references": len(result.references),
                                   "app.llm.native_stream.stopped_by_user": result.stopped_by_user})

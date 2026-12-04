@@ -126,14 +126,30 @@ def configure_logging(
     log_file: str | None = None,
     audit_log_file: str | None = None,
     loggers: Iterable[str] = (),
+    library_loggers: Iterable[str] = (),
+    library_level: str | int = logging.WARNING,
 ) -> None:
-    """Attach correlated handlers to the given operational loggers and to the audit logger. Idempotent."""
+    """Attach correlated handlers to the given operational loggers and to the audit logger. Idempotent.
+
+    `library_loggers` are third-party loggers whose records should join the operational stream — the OpenTelemetry
+    exporter above all, whose complaints are the only sign that spans are not reaching the backend. They are
+    installed at `library_level` (WARNING by default) rather than the app's level, so turning the app up to DEBUG
+    does not fill the log with their internals.
+    """
     level = logging.getLevelName(level.upper()) if isinstance(level, str) else level
+    library_level = logging.getLevelName(library_level.upper()) if isinstance(library_level, str) else library_level
     formatter: logging.Formatter = JsonLogFormatter(service_name) if log_format == "json" else TextLogFormatter()
 
     operational_handlers = _handlers(formatter, LogStream.OPERATIONAL, log_file)
     for name in loggers:
         _install(logging.getLogger(name), operational_handlers, level)
+    library_names = list(library_loggers)
+    if library_names:
+        # One handler set shared by all of them, installed at their own level (handlers carry the level, so it
+        # cannot be shared with the app's).
+        library_handlers = _handlers(formatter, LogStream.OPERATIONAL, log_file)
+        for name in library_names:
+            _install(logging.getLogger(name), library_handlers, library_level)
 
     _install(logging.getLogger(AUDIT_LOGGER_NAME), _handlers(formatter, LogStream.AUDIT, audit_log_file), logging.INFO)
 

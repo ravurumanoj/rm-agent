@@ -29,6 +29,12 @@ class ToolOutput(BaseModel):
 
     content: str = Field(..., description="Plain-text result the agent reasons over.")
     sources: list[SourceItem] = Field(default_factory=list, description="Sources backing the content.")
+    # Kept as its own field rather than left inside content, which is rewritten when a large result is
+    # condensed. A server that reports per-record access this way can then be acted on, not just read.
+    access_validation: dict[str, Any] | None = Field(
+        default=None,
+        description="The source's own report on what the caller was allowed to see, when it sends one.",
+    )
 
 
 _EMPTY_CONTENT = frozenset({"", "[]", "{}", "null", "none"})
@@ -107,6 +113,10 @@ class ReActConfig:
     # Optional hook to shrink large tool results before they enter the conversation:
     # reduce_observations(executed_calls, conversation_chars) -> executed_calls (same order).
     reduce_observations: Callable[[list[Any], int], Awaitable[list[Any]]] | None = None
+    # Optional hook to inspect a step's results and amend them before the model sees them:
+    # on_tool_results(executed_calls) -> executed_calls (same order). It runs before reduce_observations, so it
+    # still sees the untouched output; the host uses it to settle something with the user mid-run.
+    on_tool_results: Callable[[list[Any]], Awaitable[list[Any]]] | None = None
 
 
 @dataclass

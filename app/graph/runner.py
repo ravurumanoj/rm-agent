@@ -4,9 +4,10 @@ Short-term memory between turns is in-process only (app/services/checkpointer.py
 an earlier turn is otherwise recovered from the Unique chat history, which every instance reads for itself.
 
 A turn started with a `resume_context` also opens a row in the checkpoint store and saves its progress at every
-stage boundary. The row is marked terminal on every way out of the turn — answered, stopped, timed out or
-failed — so what survives as resumable is only a turn whose process died. app/services/recovery.py picks
-those up.
+stage boundary. Those saves are written in the background (app/utils/background.py), in order, so no part of the
+turn ever waits for the database; they are drained before the row is closed. The row is marked terminal on every
+way out of the turn — answered, stopped, timed out or failed — so what survives as resumable is only a turn whose
+process died. app/services/recovery.py picks those up.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import Any
 
 from app.config import settings
 from app.constants import (
+    CHECKPOINT_DRAIN_TIMEOUT_SECONDS,
     ENTRYPOINT_RECOVERY,
     GRAPH_RECURSION_LIMIT,
     RUN_STATUS_CANCELLED,
@@ -40,7 +42,8 @@ from app.services.checkpointer import in_memory_checkpointer
 from app.services.evaluation import create_default_evaluation_manager
 from app.services.unique_cancellation import TurnCancelledError
 from app.observability import get_correlation_id, query_context, set_current_attributes
-from app.services.observability import audit_query, record_query_outcome
+from app.services.observability import answering_model, audit_query, record_query_outcome
+from app.utils.background import BackgroundWriter
 from app.utils.logger import logger, preview
 
 
@@ -54,12 +57,19 @@ def _load_session(session_id: str, history_block: str) -> tuple[str, PendingClar
     the Unique chat history instead, which every instance reads for itself.
     """
     if not settings.GRAPH_CHECKPOINTER_ENABLED:
+        logger.debug("[MEMORY] session_load_skipped session_id=%s reason=GRAPH_CHECKPOINTER_ENABLED=false", session_id)
         return history_block, None
 
     snapshot = in_memory_checkpointer.load_snapshot(session_id)
     pending_raw = snapshot.get("pending_clarification")
     pending = PendingClarification.model_validate(pending_raw) if pending_raw else None
     history = history_block if history_block.strip() else in_memory_checkpointer.build_history_block(session_id)
+    logger.debug(
+        "[MEMORY] session_loaded session_id=%s snapshot=%s last_outcome=%s pending_clarification=%s "
+        "history_source=%s history_chars=%s",
+        session_id, bool(snapshot), snapshot.get("outcome", "-") or "-", pending is not None,
+        "unique" if history_block.strip() else "in_process", len(history),
+    )
     return history, pending
 
 
@@ -84,10 +94,16 @@ def _write_session(session_id: str, message: str, final_state: GraphState) -> No
 def _persist_session(session_id: str, message: str, final_state: GraphState) -> None:
     """Save the turn, retrying once; if it still fails, the answer is delivered anyway and only resume is lost."""
     if not settings.GRAPH_CHECKPOINTER_ENABLED:
+        logger.debug("[MEMORY] session_save_skipped session_id=%s reason=GRAPH_CHECKPOINTER_ENABLED=false", session_id)
         return
     for attempt in (1, 2):
         try:
             _write_session(session_id, message, final_state)
+            logger.debug(
+                "[MEMORY] session_saved session_id=%s attempt=%s outcome=%s pending_clarification=%s reply_chars=%s",
+                session_id, attempt, final_state.get("outcome", "-") or "-",
+                final_state.get("new_pending_clarification") is not None, len(final_state.get("final_output", "")),
+            )
             return
         except Exception:
             if attempt == 2:
@@ -99,24 +115,89 @@ def _persist_session(session_id: str, message: str, final_state: GraphState) -> 
 # --- running the graph -------------------------------------------------------------------------------------------
 
 
-async def _save_checkpoint(run_id: str, state: GraphState) -> None:
-    """Save progress at a stage boundary. Best-effort: a failed save costs only the ability to resume this turn."""
+# One writer per in-flight run, so a turn's checkpoint saves never wait for the database on the RM's critical
+# path. They still run in order and are drained before the run's row is closed; keyed by run id because both
+# endings reach it from different places (run_turn's finally, and recovery's close_run after delivery).
+_checkpoint_writers: dict[str, BackgroundWriter] = {}
+
+
+def _checkpoint_writer(run_id: str) -> BackgroundWriter:
+    writer = _checkpoint_writers.get(run_id)
+    if writer is None:
+        writer = BackgroundWriter(f"checkpoint:{run_id[:8]}", log=logger)
+        _checkpoint_writers[run_id] = writer
+    return writer
+
+
+async def _drain_checkpoints(run_id: str) -> None:
+    """Let the run's queued saves finish before its row is closed, so none of them lands on a closed row."""
+    writer = _checkpoint_writers.pop(run_id, None)
+    if writer is None:
+        return
+    if writer.pending:
+        logger.debug("[CHECKPOINT] draining run_id=%s queued=%s", run_id, writer.pending)
+    await writer.drain(timeout=CHECKPOINT_DRAIN_TIMEOUT_SECONDS)
+
+
+def _forget_run(run_id: str, *, cancel: bool) -> None:
+    writer = _checkpoint_writers.pop(run_id, None)
+    if writer is not None and cancel:
+        writer.cancel()
+
+
+def discard_run(run_id: str) -> None:
+    """Drop a run's queued saves without waiting: another attempt owns the row now and must not be written over."""
+    _forget_run(run_id, cancel=True)
+
+
+def release_run(run_id: str) -> None:
+    """Stop tracking the run but let its queued saves finish: the turn is leaving this process, and the further
+    along the row is left, the less the instance that picks it up has to run again."""
+    _forget_run(run_id, cancel=False)
+
+
+def _save_checkpoint(run_id: str, state: GraphState) -> None:
+    """Queue this stage boundary to be saved, and return at once: the turn never waits for the database.
+
+    Serialising the state and writing it is the slowest thing the graph loop does, and nothing in the turn needs
+    its result — it only decides whether a turn whose process dies can be finished by another instance. So it is
+    handed to the run's background writer, which keeps the saves in order (an older snapshot can never overwrite
+    a newer one) and is drained before the row is closed.
+    """
     target = resume_target(state)
     if not target:
         return
+    stage = state.get("current_stage", 0)
+    # A shallow copy taken now: the graph moves on to the next super-step while this one is being serialised.
+    snapshot = dict(state)
+    _checkpoint_writer(run_id).submit(
+        lambda: _write_checkpoint(run_id, snapshot, target, stage), label=f"{target}@stage{stage}"
+    )
+    logger.debug("[CHECKPOINT] queued run_id=%s resume_from=%s stage=%s", run_id, target, stage)
+
+
+async def _write_checkpoint(run_id: str, state: GraphState, target: str, stage: int) -> None:
+    """The queued save. Best-effort: a failed save costs only the ability to resume this turn."""
     try:
         state_json = await asyncio.to_thread(state_to_json, state)
-        await checkpoint_store.save_checkpoint(
+        rows = await checkpoint_store.save_checkpoint(
             run_id,
             resume_from=target,
-            current_stage=state.get("current_stage", 0),
+            current_stage=stage,
             replan_count=state.get("replan_count", 0),
             state_json=state_json,
         )
-        logger.debug(
-            "[CHECKPOINT] saved run_id=%s resume_from=%s stage=%s bytes=%s",
-            run_id, target, state.get("current_stage", 0), len(state_json),
-        )
+        if rows:
+            logger.debug(
+                "[CHECKPOINT] saved run_id=%s resume_from=%s stage=%s bytes=%s", run_id, target, stage, len(state_json)
+            )
+        else:
+            # The run was closed (or its row purged) before this save landed. Expected on the last boundary of a
+            # fast turn; anything else means the row went missing under a live run.
+            logger.debug(
+                "[CHECKPOINT] save_ignored run_id=%s resume_from=%s stage=%s; the run is no longer live",
+                run_id, target, stage,
+            )
     except Exception as exc:
         logger.warning(
             "[CHECKPOINT] save_failed run_id=%s resume_from=%s error=%s: %s; the turn continues without it",
@@ -132,15 +213,22 @@ async def _stream_graph(initial_state: GraphState, run_id: str | None) -> GraphS
     """
     final_state: GraphState = initial_state
     record_state(initial_state)
+    steps = 0
     async for state in get_compiled_graph().astream(
         initial_state, config={"recursion_limit": GRAPH_RECURSION_LIMIT}, stream_mode="values"
     ):
         final_state = state
+        steps += 1
         # Noted before the checkpoint: if the turn's limit expires it is cancelled mid-await, and this is the
         # only record of how far it had got (app/graph/salvage.py).
         record_state(state)
+        logger.debug(
+            "[GRAPH] super_step=%s stage=%s phase=%s outcome=%s trace=%s",
+            steps, state.get("current_stage", 0), state.get("phase", "-"), state.get("outcome", "-") or "-",
+            state.get("node_trace", []),
+        )
         if run_id:
-            await _save_checkpoint(run_id, state)
+            _save_checkpoint(run_id, state)  # queued, not awaited: see _save_checkpoint
     return final_state
 
 
@@ -156,6 +244,10 @@ async def _open_run(
 ) -> str | None:
     """Open a checkpoint row for this turn. Returns the run id, or None when the turn cannot be checkpointed."""
     if not checkpoint_store.store_enabled():
+        logger.debug(
+            "[CHECKPOINT] run_not_opened session_id=%s reason=postgres_disabled; this turn cannot be resumed",
+            session_id,
+        )
         return None
     run_id = str(uuid.uuid4())
     try:
@@ -190,11 +282,14 @@ async def _close_run(run_id: str | None, state: GraphState | None, status: str) 
     """
     if not run_id:
         return
+    # The queued saves go in first: this call replaces the snapshot they write, and a save landing after it would
+    # put a finished turn back in front of the recovery sweeper. The store refuses such a save as well, so even a
+    # drain that times out cannot reopen the run.
+    await _drain_checkpoints(run_id)
     audit_json: str | None = None
-    outcome, model = "", ""
+    outcome, model = "", answering_model(state)
     if state is not None:
         outcome = str(state.get("outcome") or "")
-        model = str(state.get("requested_model") or "")
         try:
             audit_json = await asyncio.to_thread(state_to_audit_json, state)
         except Exception:
@@ -260,7 +355,7 @@ async def _finish_turn(
         final_state.get("node_trace", []), preview(result.reply),
     )
     signals = record_query_outcome(final_state)
-    audit_query(question=message, final_state=final_state, signals=signals)
+    # audit_query(question=message, final_state=final_state, signals=signals)
     return result
 
 
@@ -319,6 +414,7 @@ async def run_turn(
                 "mcp_servers": mcp_servers or [],
                 "pending_clarification": pending,
                 "replan_count": 0,
+                "hitl_rounds": 0,
                 "current_stage": 0,
                 "agent_results": {},
             }
@@ -331,6 +427,11 @@ async def run_turn(
                     initial_state=initial_state,
                     resume_context=resume_context,
                     model=requested_model,
+                )
+            else:
+                logger.debug(
+                    "[CHECKPOINT] run_not_opened session_id=%s reason=no_resume_context; there would be nowhere to "
+                    "deliver the answer of a turn picked up by another instance", session_id,
                 )
 
             final_state = await _stream_graph(initial_state, run_id)
@@ -352,6 +453,10 @@ async def run_turn(
                 "leaving the run resumable",
                 session_id, run_id or "-", int((time.perf_counter() - started) * 1000),
             )
+            if run_id:
+                # The row has to stay resumable, so it is not closed and its queued saves are left to finish on
+                # their own: each one that lands is progress the instance that picks this run up need not repeat.
+                release_run(run_id)
             run_id, audited = None, False
             raise
         except TurnCancelledError as exc:

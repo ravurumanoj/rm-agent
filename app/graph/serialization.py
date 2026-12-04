@@ -20,6 +20,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.schemas.agent_io import AgentResult
+from app.schemas.hitl import HitlAnswer
 from app.schemas.orchestrator import (
     ExecutionPlan,
     ExtractedEntities,
@@ -39,7 +40,10 @@ _MODEL_FIELDS: dict[str, type[BaseModel]] = {
     "sufficiency": SufficiencyVerdict,
 }
 _MODEL_DICT_FIELDS: dict[str, type[BaseModel]] = {"agent_results": AgentResult}
-_MODEL_LIST_FIELDS: dict[str, type[BaseModel]] = {"refetch_history": RefetchInstruction}
+_MODEL_LIST_FIELDS: dict[str, type[BaseModel]] = {
+    "refetch_history": RefetchInstruction,
+    "hitl_records": HitlAnswer,
+}
 
 
 def state_to_json(state: dict[str, Any]) -> str:

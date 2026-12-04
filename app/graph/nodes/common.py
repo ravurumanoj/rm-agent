@@ -17,7 +17,7 @@ from app.services.unique_cancellation import raise_if_cancelled
 from app.services.unique_chat import current_step_logger
 from app.services.unique_progress import current_progress
 from app.utils.logger import logger
-from app.utils.timeouts import node_timeout_seconds
+from app.utils.timeouts import current_node_limit, node_timeout_seconds
 
 NodeFn = Callable[[Any], Awaitable[dict[str, Any]]]
 StepDescriber = Callable[[dict[str, Any]], str | None]
@@ -97,7 +97,12 @@ async def _run_within_limit(
     seconds = node_timeout_seconds(name)
     try:
         async with asyncio.timeout(seconds) as limit:
-            return await fn(state)
+            # Published so a node that waits on the RM can give its own limit that time back (excuse_wait).
+            limit_token = current_node_limit.set(limit)
+            try:
+                return await fn(state)
+            finally:
+                current_node_limit.reset(limit_token)
     except TimeoutError:
         if not limit.expired():
             raise  # raised inside the node, not by its own limit
@@ -151,7 +156,7 @@ def traced_node(
                     with llm_call(name):  # LLM spans inside this node are named after it, e.g. llm.final_agent
                         update = await _run_within_limit(fn, state, name, start_text, on_timeout)
                     if progress:
-                        progress.record(name, update)
+                        await progress.record(name, update)
                     logger.debug(
                         "[GRAPH] node_completed node=%s duration_ms=%s update_keys=%s",
                         name, int((time.perf_counter() - started) * 1000), sorted(update),

@@ -28,6 +28,7 @@ from app.constants import (
     RETENTION_SWEEP_INTERVAL_HOURS,
 )
 from app.db import session as db_session
+from app.db.calls import db_call
 from app.db.models import ChatHistorySummary, ClientContact, GraphRunCheckpoint, QueryAudit
 from app.utils.logger import logger
 
@@ -95,7 +96,11 @@ def _purge(rule: RetentionRule, cutoff: datetime, batch: int) -> int:
 async def purge_older_than(rule: RetentionRule, batch: int = RETENTION_DELETE_BATCH_SIZE) -> int:
     """Apply one retention rule. Raises on failure, so the caller decides how to report it."""
     cutoff = _cutoff(rule.days, rule.naive_utc)
-    return await asyncio.to_thread(_purge, rule, cutoff, batch)
+    logger.debug(
+        "[RETENTION] purge_started table=%s keep_days=%s cutoff=%s batch=%s",
+        rule.name, rule.days, cutoff.isoformat(), batch,
+    )
+    return await db_call(f"retention.purge.{rule.name}", _purge, rule, cutoff, batch)
 
 
 async def run_retention_sweep() -> dict[str, int]:

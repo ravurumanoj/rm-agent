@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import time
 from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlparse
@@ -64,6 +65,10 @@ class _State:
     config: ObservabilityConfig = field(default_factory=lambda: ObservabilityConfig(enabled=False))
     provider: Any = None
     tracer: Any = None
+    # Spans this process has produced. The exporter is a batch processor on its own thread, so these are the only
+    # numbers the app itself can state: how much it handed over, not what the backend accepted.
+    spans_started: int = 0
+    spans_ended: int = 0
 
 
 _state = _State()
@@ -82,9 +87,15 @@ def get_tracer() -> trace.Tracer:
 
 
 class QueryContextSpanProcessor(SpanProcessor):
-    """Stamps correlation id, session id and user id on every span at start, including library spans."""
+    """Stamps correlation id, session id and user id on every span at start, including library spans.
+
+    It is also where this package can say what it is producing: every span is counted, and under DEBUG each one
+    is logged as it ends with its name, status, duration and attribute count. That is the answer to "is anything
+    actually being traced", which is otherwise only visible in the backend, long after the fact.
+    """
 
     def on_start(self, span: Span, parent_context: Any = None) -> None:
+        _state.spans_started += 1
         context = current_query_context()
         if context.correlation_id != NO_CORRELATION_ID:
             span.set_attribute(Attr.CORRELATION_ID, context.correlation_id)
@@ -98,6 +109,18 @@ class QueryContextSpanProcessor(SpanProcessor):
             span.set_attribute(Attr.USER_EMAIL, context.user_email)
 
     def on_end(self, span: ReadableSpan) -> None:
+        _state.spans_ended += 1
+        if not log.isEnabledFor(logging.DEBUG):
+            return None
+        context = span.get_span_context()
+        started, ended = span.start_time, span.end_time
+        log.debug(
+            "[OBS] span_ended name=%s status=%s duration_ms=%s attributes=%s events=%s trace_id=%s span_id=%s",
+            span.name, span.status.status_code.name,
+            int((ended - started) / 1_000_000) if started and ended else -1,
+            len(span.attributes or {}), len(span.events or ()),
+            format(context.trace_id, "032x"), format(context.span_id, "016x"),
+        )
         return None
 
     def shutdown(self) -> None:
@@ -157,12 +180,22 @@ def shutdown_observability(timeout_millis: int = 5000) -> None:
     """Flush buffered spans (the batch processor holds them in memory) and stop the provider."""
     provider = _state.provider
     if provider is None:
+        log.debug("[OBS] shutdown_skipped reason=not_started")
         return
+    started = time.perf_counter()
+    flushed = False
     try:
-        provider.force_flush(timeout_millis=timeout_millis)
+        flushed = bool(provider.force_flush(timeout_millis=timeout_millis))
         provider.shutdown()
     except Exception:
         log.warning("[OBS] flush_failed; buffered spans may be lost", exc_info=True)
+    # The counts are what this process handed to the exporter. spans_started above spans_ended means spans were
+    # still open at shutdown (an interrupted turn); flushed=false means the exporter did not finish sending.
+    log.info(
+        "[OBS] shutdown backend=%s project=%s spans_started=%s spans_ended=%s flushed=%s duration_ms=%s",
+        _state.config.backend, _state.config.project_name, _state.spans_started, _state.spans_ended, flushed,
+        int((time.perf_counter() - started) * 1000),
+    )
     _state.provider = None
     _state.tracer = None
 

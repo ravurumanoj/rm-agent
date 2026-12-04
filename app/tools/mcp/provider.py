@@ -4,7 +4,9 @@ Which servers an agent uses is configuration: MCP_<AGENT>_SERVER_IDS (app/config
 comma-separated list of Unique MCP server ids. Per run (tools depend on the turn, so nothing is cached):
 1. the servers Unique sent on the event (carried by the task from the graph state) are filtered to the agent's ids;
 2. every tool of those servers is offered as is: its name, description and input schema. The model's arguments
-   are sent unchanged; the server validates them and applies its own defaults;
+   are sent unchanged, with one exception: an argument the schema declares for the correlation id always carries
+   this flow's id (the spellings looked for are MCP_CORRELATION_ID_ARGUMENTS in app/constants.py), never a value
+   the model invented. The server validates the arguments and applies its own defaults;
 3. a call the server rejects (wrong or missing value, wrong type) is logged as a warning and returned to the model
    with the server's message and the tool's schema, so it can correct the call;
 4. a configured server that is not on the event (not enabled / not connected), or an empty id list, is reported as
@@ -22,7 +24,10 @@ from typing import Any
 from langchain_core.tools import BaseTool, StructuredTool
 
 from app.config import settings
+from app.constants import MCP_CORRELATION_ID_ARGUMENTS
+from app.observability.context import NO_CORRELATION_ID, get_correlation_id
 from app.schemas.agent_io import AgentTask
+from app.tools.mcp.arguments import enforce, find_argument, without_argument
 from app.tools.mcp.catalog import CatalogServer, CatalogTool, parse_catalog
 from app.tools.mcp.results import to_tool_output
 from app.tools.mcp.transport import McpTransport, UniqueMcpTransport
@@ -62,20 +67,40 @@ def _neutralize(text: str) -> str:
     return neutralize_delimiters(text or "").strip()
 
 
+def _correlation_id() -> str:
+    """This flow's correlation id, or "" when none is bound: then the call goes out as the model wrote it."""
+    correlation_id = get_correlation_id()
+    return "" if correlation_id == NO_CORRELATION_ID else correlation_id
+
+
 def _build_tool(server: CatalogServer, tool: CatalogTool, transport: McpTransport) -> BaseTool:
     connector = server.name
+    # The correlation id is the host's to set: a tool that asks for one gets this flow's id, whatever the model
+    # wrote for it. Resolved once, here, because the schema is the same for every call of this tool.
+    correlation_argument = find_argument(tool.input_schema, MCP_CORRELATION_ID_ARGUMENTS)
+    # Kept out of the citation: it says nothing about the data, and the descriptor puts every required argument
+    # on the reference card the RM reads (app/services/call_descriptor.py).
+    citation_schema = without_argument(tool.input_schema, correlation_argument)
+    if correlation_argument:
+        logger.debug(
+            "[MCP] correlation_argument connector=%s tool=%s argument=%s", connector or "-", tool.name,
+            correlation_argument,
+        )
 
     async def _run(**arguments: Any) -> dict[str, Any]:
-        result = await transport.call(name=tool.name, arguments=arguments, connector=connector)
+        # The argument stays in the schema the model sees, so a server that requires it never gets a call
+        # without one; whatever value came back with the call is replaced here.
+        call_arguments = enforce(arguments, correlation_argument, _correlation_id())
+        result = await transport.call(name=tool.name, arguments=call_arguments, connector=connector)
         if result.is_error:
             logger.warning(
-                "[MCP] tool_error connector=%s tool=%s args=%s error=%s", connector, tool.name, preview(arguments),
-                preview(result.text),
+                "[MCP] tool_error connector=%s tool=%s args=%s error=%s", connector, tool.name,
+                preview(call_arguments), preview(result.text),
             )
             raise ToolRejectedError(f"{connector or 'The server'} returned an error: {result.text[:_MAX_ERROR_CHARS]}")
         output = to_tool_output(
-            result, connector=connector, tool_name=tool.name, arguments=arguments,
-            reference_mapping=tool.reference_mapping,
+            result, connector=connector, tool_name=tool.name, arguments=call_arguments,
+            reference_mapping=tool.reference_mapping, input_schema=citation_schema,
         )
         output.content = _neutralize(output.content)
         return output.model_dump()

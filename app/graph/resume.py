@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.constants import (
+    NODE_ADMIN_DIRECT,
     NODE_FINAL_AGENT,
     NODE_ORCHESTRATOR,
     NODE_REDUCE_OUTPUTS,
@@ -38,7 +39,17 @@ from app.utils.logger import logger
 
 # Nodes a resumed run may re-enter at. Everything else either costs nothing to redo (the terminal reply nodes) or
 # is not a point where the state is complete enough to resume from.
-ENTRY_NODES = (NODE_ORCHESTRATOR, NODE_STAGE_DISPATCH, NODE_REDUCE_OUTPUTS, NODE_SUFFICIENCY, NODE_FINAL_AGENT)
+# admin_direct is listed whatever ADMIN_DIRECT_ANSWER says, and the graph always builds it, so a turn
+# checkpointed on its way there is resumable by a build that has the switch the other way round. Re-entering it
+# costs nothing: it only reads the agent result the checkpoint already carries.
+ENTRY_NODES = (
+    NODE_ORCHESTRATOR,
+    NODE_STAGE_DISPATCH,
+    NODE_REDUCE_OUTPUTS,
+    NODE_SUFFICIENCY,
+    NODE_FINAL_AGENT,
+    NODE_ADMIN_DIRECT,
+)
 _RESUMABLE = frozenset(ENTRY_NODES)
 
 # Which routing rule decides what follows each boundary node. Reusing the edge helpers is deliberate: resume

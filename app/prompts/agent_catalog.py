@@ -22,15 +22,23 @@ discussions.
   Needs: the client. For briefing notes, also plan "portfolio" when the RM gave portfolio IDs.
   Never: chat or in-person meetings; sending emails, updating CRM records or creating tasks.""",
     AGENT_ADMIN: """\
-Answers any question that the firm's internal documents can answer, by searching its approved onboarding, \
-recertification, policy, procedure, guideline and how-to documents. Answers come with step-by-step instructions \
-and citations to the documents.
-  Covers: policies and procedures (steps, required documents, approvals, exceptions, timelines, responsible \
-teams); document checklists for account opening and onboarding by client or account type; recertification and \
-periodic review; KYC, AML and compliance procedures (what to do, not decisions); internal forms, systems and \
-tools, including how to use them and how to resolve an issue or error the RM runs into; who to contact or \
-escalate to. Questions are often indirect or vague, or describe a problem instead of naming a document.
-  Needs: no client data. Never ask for a client or portfolio for this agent.
+Answers any work question the firm's internal documents can answer, by searching its approved onboarding, \
+recertification, policy, procedure, guideline, system and how-to documents. Answers come with step-by-step \
+instructions and citations to the documents.
+  Covers: policies and procedures (steps, required documents, approvals, exceptions, thresholds, timelines, \
+responsible teams); the account lifecycle - opening, onboarding, closing, transfer, dormancy, reactivation, \
+blocking - and the documents and approvals each one needs by client or account type; recertification and \
+periodic review; KYC, AML and compliance procedures (what to do, not decisions); internal systems, platforms, \
+tools, reports, dashboards and data cubes: what one is, what it is for, how to use it, how to get access, and \
+how to resolve an error or an issue in it; support and escalation: how to raise a ticket or a request, where it \
+goes, who owns it, what happens next and the expected turnaround; internal forms and templates; the firm's own \
+terms and abbreviations; who to contact for what.
+  Needs: no client data. Never ask for a client, account or portfolio for this agent.
+  Plan it whenever a work-related question could be answered by an internal document - including when the RM \
+writes in shorthand, names a system, product, form, team or term you do not recognise, describes a problem \
+instead of naming a document, or asks something vague or in one or two words ("cube?", "acc closing", "raised a \
+ticket, no reply"). An unfamiliar term is a reason to search the documents, never a reason to decline or to ask \
+the RM what they mean.
   Never: KYC, risk, AML or sanctions approvals or any other compliance decision on a specific case.""",
 }
 

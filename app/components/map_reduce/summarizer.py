@@ -11,12 +11,18 @@ tree reduce (merge and recompute, recursing until it fits, depth-capped) -> figu
 transformed before the LLM reads it. Nothing is dropped silently: failed chunks are reported, and a failed merge
 keeps the extracts as they are.
 `llm` is any object with `async ainvoke(messages)` returning a message with `.content`.
+
+`budget_seconds` bounds the whole reduction. It is what keeps a map-reduce from eating a caller's deadline: once
+the budget is spent no further call is started, and what has already been extracted is merged and returned with
+the rest reported as unprocessed. Without it the caller's own deadline eventually cancels the work mid-call, and
+a cancellation takes every finished extract down with it — minutes of completed work thrown away for nothing.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,6 +67,7 @@ class MapReduceResult:
     depth: int = 0
     failed_parts: list[int] = field(default_factory=list)
     unverified_figures: list[str] = field(default_factory=list)
+    out_of_time: bool = False  # the budget ran out, so some parts were never started
 
 
 class MapReduceSummarizer:
@@ -75,28 +82,50 @@ class MapReduceSummarizer:
     def needs_reduction(self, text: str) -> bool:
         return self.tokens(text) > self.config.trigger_tokens
 
-    async def reduce(self, content: str, *, goal: str, context: str = "", force: bool = False) -> MapReduceResult:
-        """Consolidate content for the goal; force=True map-reduces even when it already fits."""
+    async def reduce(
+        self,
+        content: str,
+        *,
+        goal: str,
+        context: str = "",
+        force: bool = False,
+        budget_seconds: float | None = None,
+    ) -> MapReduceResult:
+        """Consolidate content for the goal; force=True map-reduces even when it already fits.
+
+        `budget_seconds` is how long the whole reduction may take. No call is started once it is spent, so the
+        result is whatever was extracted by then, with the rest reported as unprocessed. None means no budget,
+        and then only the caller's own deadline ends it — by cancelling it, which loses everything.
+        """
         input_tokens = self.tokens(content)
         if not force and not self.needs_reduction(content):
             return MapReduceResult(content, False, input_tokens, input_tokens)
 
+        deadline = time.monotonic() + budget_seconds if budget_seconds is not None else None
+        started = time.monotonic()
         chunks = split_into_chunks(content, max_tokens=self.config.chunk_tokens, chars_per_token=self.config.chars_per_token)
         head = dataset_head(content)
-        log.debug("[MAP_REDUCE] started input_tokens=%s parts=%s chunk_tokens=%s", input_tokens, len(chunks), self.config.chunk_tokens)
+        log.debug(
+            "[MAP_REDUCE] started input_tokens=%s parts=%s chunk_tokens=%s parallel=%s budget_s=%s",
+            input_tokens, len(chunks), self.config.chunk_tokens, self.config.max_parallel,
+            f"{budget_seconds:.0f}" if budget_seconds is not None else "-",
+        )
         extracts = await asyncio.gather(
             *(
-                self._map(chunk, number, len(chunks), goal, context, head if number > 1 else "")
+                self._map(chunk, number, len(chunks), goal, context, head if number > 1 else "", deadline)
                 for number, chunk in enumerate(chunks, start=1)
             )
         )
         failed = [number for number, extract in enumerate(extracts, start=1) if extract is None]
         usable = [extract for extract in extracts if extract]
+        out_of_time = deadline is not None and time.monotonic() >= deadline
         if not usable:
-            log.error("[MAP_REDUCE] all_parts_failed parts=%s; keeping the original content", len(chunks))
-            return MapReduceResult(content, False, input_tokens, input_tokens, len(chunks), 0, failed)
+            log.error("[MAP_REDUCE] all_parts_failed parts=%s out_of_time=%s; keeping the original content",
+                      len(chunks), out_of_time)
+            return MapReduceResult(content, False, input_tokens, input_tokens, len(chunks), 0, failed,
+                                   out_of_time=out_of_time)
 
-        text, depth = await self._reduce_tree(usable, goal, context, failed, depth=1)
+        text, depth = await self._reduce_tree(usable, goal, context, failed, depth=1, deadline=deadline)
         unverified = find_unverified_figures(text, content)
         if unverified:
             text += (
@@ -104,12 +133,27 @@ class MapReduceSummarizer:
                 + ", ".join(unverified)
             )
         (log.warning if failed or unverified else log.debug)(
-            "[MAP_REDUCE] completed parts=%s failed_parts=%s depth=%s tokens=%s->%s unverified_figures=%s",
+            "[MAP_REDUCE] completed parts=%s failed_parts=%s depth=%s tokens=%s->%s unverified_figures=%s "
+            "duration_ms=%s out_of_time=%s",
             len(chunks), failed, depth, input_tokens, self.tokens(text), unverified,
+            int((time.monotonic() - started) * 1000), out_of_time,
         )
-        return MapReduceResult(text, True, input_tokens, self.tokens(text), len(chunks), depth, failed, unverified)
+        return MapReduceResult(
+            text, True, input_tokens, self.tokens(text), len(chunks), depth, failed, unverified,
+            out_of_time=out_of_time,
+        )
 
-    async def _map(self, chunk: str, number: int, total: int, goal: str, context: str, head: str) -> str | None:
+    def _out_of_time(self, deadline: float | None) -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
+    async def _map(
+        self, chunk: str, number: int, total: int, goal: str, context: str, head: str, deadline: float | None
+    ) -> str | None:
+        if self._out_of_time(deadline):
+            # Not started rather than cancelled half-way: the parts that did run are kept and this one is
+            # reported as unprocessed, which the prompts downstream are built to read.
+            log.warning("[MAP_REDUCE] map_skipped part=%s/%s reason=out_of_time; reported as unprocessed", number, total)
+            return None
         prompt = MAP_USER_TEMPLATE.format(
             goal=goal,
             context=context or "(none)",
@@ -118,37 +162,54 @@ class MapReduceSummarizer:
             parts=total,
             chunk=chunk,
         )
+        started = time.monotonic()
         try:
             with llm_call(f"map_reduce.map.part_{number}"):
-                return await self._call(MAP_SYSTEM_PROMPT, prompt)
+                extract = await self._call(MAP_SYSTEM_PROMPT, prompt)
         except Exception:
             log.warning("[MAP_REDUCE] map_failed part=%s/%s chunk_chars=%s; reported as unprocessed", number, total, len(chunk), exc_info=True)
             return None
+        log.debug(
+            "[MAP_REDUCE] map_done part=%s/%s chunk_chars=%s extract_chars=%s duration_ms=%s",
+            number, total, len(chunk), len(extract), int((time.monotonic() - started) * 1000),
+        )
+        return extract
 
     async def _reduce_tree(
-        self, extracts: list[str], goal: str, context: str, failed: list[int], *, depth: int
+        self, extracts: list[str], goal: str, context: str, failed: list[int], *, depth: int, deadline: float | None
     ) -> tuple[str, int]:
         """Merge extracts; groups are merged first when they do not fit one call. Never drops an extract."""
         if len(extracts) == 1 and not failed:
             return extracts[0], depth - 1
         groups = self._group(extracts)
         if len(groups) == 1:
-            return await self._merge(groups[0], goal, context, failed, depth, 1), depth
-        # Stop merging when it can no longer shrink anything (every extract alone fills a call) or at the cap.
-        if depth >= self.config.max_depth or all(len(group) == 1 for group in groups):
-            log.warning("[MAP_REDUCE] merge_stopped depth=%s/%s extracts=%s; keeping them side by side", depth, self.config.max_depth, len(extracts))
+            return await self._merge(groups[0], goal, context, failed, depth, 1, deadline), depth
+        # Stop merging when it can no longer shrink anything (every extract alone fills a call), at the cap, or
+        # when there is no time left to merge in: the extracts are already the answer, just not condensed.
+        if depth >= self.config.max_depth or all(len(group) == 1 for group in groups) or self._out_of_time(deadline):
+            log.warning(
+                "[MAP_REDUCE] merge_stopped depth=%s/%s extracts=%s out_of_time=%s; keeping them side by side",
+                depth, self.config.max_depth, len(extracts), self._out_of_time(deadline),
+            )
             side_by_side = "\n\n".join(extracts)
             if failed:
                 side_by_side += "\n\n### Not available\nUnprocessed parts: " + ", ".join(f"part {n}" for n in failed)
             return side_by_side, depth
         merged = await asyncio.gather(
-            *(self._merge(group, goal, context, [], depth, number) for number, group in enumerate(groups, start=1))
+            *(self._merge(group, goal, context, [], depth, number, deadline) for number, group in enumerate(groups, start=1))
         )
-        return await self._reduce_tree(list(merged), goal, context, failed, depth=depth + 1)
+        return await self._reduce_tree(list(merged), goal, context, failed, depth=depth + 1, deadline=deadline)
 
     async def _merge(
-        self, extracts: list[str], goal: str, context: str, failed: list[int], depth: int, group: int
+        self, extracts: list[str], goal: str, context: str, failed: list[int], depth: int, group: int,
+        deadline: float | None = None,
     ) -> str:
+        if self._out_of_time(deadline):
+            log.warning(
+                "[MAP_REDUCE] merge_skipped level=%s group=%s extracts=%s reason=out_of_time; keeping them unmerged",
+                depth, group, len(extracts),
+            )
+            return "\n\n".join(extracts)
         blocks = "\n\n".join(
             EXTRACT_TEMPLATE.format(number=number, total=len(extracts), text=text)
             for number, text in enumerate(extracts, start=1)
@@ -159,13 +220,19 @@ class MapReduceSummarizer:
             unprocessed=", ".join(f"part {number}" for number in failed) or "(none)",
             extracts=blocks,
         )
+        started = time.monotonic()
         try:
             with llm_call(f"map_reduce.reduce.level_{depth}.group_{group}"):
-                return await self._call(REDUCE_SYSTEM_PROMPT, prompt)
+                merged = await self._call(REDUCE_SYSTEM_PROMPT, prompt)
         except Exception:
             # Keep every extract rather than lose data; the next steps can still read them.
             log.warning("[MAP_REDUCE] merge_failed level=%s group=%s extracts=%s; keeping them unmerged", depth, group, len(extracts), exc_info=True)
             return "\n\n".join(extracts)
+        log.debug(
+            "[MAP_REDUCE] merge_done level=%s group=%s extracts=%s chars=%s duration_ms=%s",
+            depth, group, len(extracts), len(merged), int((time.monotonic() - started) * 1000),
+        )
+        return merged
 
     def _group(self, extracts: list[str]) -> list[list[str]]:
         """Consecutive extracts packed into groups that each fit one reduce call."""

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from app.components.react.models import ReActStep, SourceItem, ToolCallRecord
 from app.constants import AGENT_STATUS_OK
+from app.schemas.hitl import HitlAnswer
 from app.schemas.orchestrator import AgentId, ExtractedEntities
 
 
@@ -33,6 +34,13 @@ class AgentTask(BaseModel):
         description="Findings from other agents the task may build on. Empty when nothing precedes this step.",
     )
     extra_instruction: str = Field(default="", description="Re-fetch or refinement guidance. Empty on first pass.")
+    hitl_notes: str = Field(
+        default="",
+        description=(
+            "What the RM has already confirmed this turn, rendered for the prompt. Treat it as settled: do not "
+            "ask about those points again, and work to what was agreed."
+        ),
+    )
     attempt: int = Field(default=1, ge=1, description="1 for the first pass, incremented on each re-fetch.")
     stage: int = Field(default=1, ge=1, description="Plan stage the task runs in (1-based); a stage's tasks run in parallel.")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Request metadata such as client_id.")
@@ -64,3 +72,9 @@ class AgentResult(BaseModel):
         description="Why the loop ended: final_answer, max_iterations, repeated_calls, llm_error or single_call.",
     )
     error: str | None = Field(default=None, description="Agent-level error, when the agent itself failed.")
+    # An agent runs with only its AgentTask for input, so this is how anything it settled with the RM mid-run
+    # gets back to the graph: the agent node copies it into state["hitl_records"].
+    hitl: list[HitlAnswer] = Field(
+        default_factory=list,
+        description="Questions this agent put to the RM while it ran, and what was decided.",
+    )

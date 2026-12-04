@@ -10,7 +10,6 @@ recovery sweeper looks for.
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -25,8 +24,13 @@ from app.constants import (
     RUN_STATUS_RUNNING,
 )
 from app.db import session as db_session
+from app.db.calls import db_call
 from app.db.models import GraphRunCheckpoint
 from app.utils.logger import logger
+
+# A run that is still being worked on: the only state in which a progress checkpoint may be written. Once the row
+# is terminal it stays terminal, so a background save that lands late can never make a finished turn resumable.
+LIVE_RUN_STATUSES = (RUN_STATUS_RUNNING, RUN_STATUS_RESUMING)
 
 
 @dataclass(frozen=True)
@@ -105,28 +109,44 @@ async def create_run(
         finished_at=None,
         updated_at=now,
     )
-    await asyncio.to_thread(_create, row)
+    logger.debug(
+        "[CHECKPOINT] store_create run_id=%s session_id=%s attempt=%s state_bytes=%s chat_context_bytes=%s",
+        run_id, session_id, attempt, len(state_json), len(chat_context_json),
+    )
+    await db_call("checkpoint.create_run", _create, row)
 
 
-def _save(run_id: str, values: dict) -> None:
+def _save(run_id: str, values: dict, statuses: tuple[str, ...] = ()) -> int:
     """A statement, not a loaded object: the state column holds the whole snapshot, and loading it only to
-    overwrite it would read megabytes back for nothing. A row that is already gone updates nothing."""
+    overwrite it would read megabytes back for nothing. A row that is already gone updates nothing.
+
+    `statuses`, when given, restricts the update to a row still in one of them. Returns the rows it changed, so
+    the caller can tell "written" from "the row was gone or had already moved on".
+    """
     with db_session.session_scope() as session:
-        session.execute(
-            update(GraphRunCheckpoint)
-            .where(GraphRunCheckpoint.run_id == run_id)
-            .values(**values)
-            .execution_options(synchronize_session=False)
+        statement = update(GraphRunCheckpoint).where(GraphRunCheckpoint.run_id == run_id)
+        if statuses:
+            statement = statement.where(GraphRunCheckpoint.status.in_(statuses))
+        result = session.execute(
+            statement.values(**values).execution_options(synchronize_session=False)
         )
+        return result.rowcount or 0
 
 
 async def save_checkpoint(
     run_id: str, *, resume_from: str, current_stage: int, replan_count: int, state_json: str
-) -> None:
-    """Record progress at a stage boundary and refresh the heartbeat. Raises on failure."""
+) -> int:
+    """Record progress at a stage boundary and refresh the heartbeat. Raises on failure.
+
+    Returns the number of rows written: 0 means the run was already closed (or its row purged) and the
+    checkpoint was deliberately dropped. The caller writes this in the background, so a save can arrive after
+    the turn has ended; the status guard is what keeps such a save from reopening a finished run and handing it
+    to the recovery sweeper.
+    """
     _require_enabled()
     now = _utcnow()
-    await asyncio.to_thread(
+    return await db_call(
+        "checkpoint.save",
         _save,
         run_id,
         {
@@ -138,6 +158,7 @@ async def save_checkpoint(
             "heartbeat_at": now,
             "updated_at": now,
         },
+        LIVE_RUN_STATUSES,
     )
 
 
@@ -165,7 +186,11 @@ async def finish_run(
     }
     if audit_state_json is not None:
         values["state"] = audit_state_json
-    await asyncio.to_thread(_save, run_id, values)
+    rows = await db_call("checkpoint.finish_run", _save, run_id, values)
+    logger.debug(
+        "[CHECKPOINT] store_finish run_id=%s status=%s rows=%s audit_state=%s",
+        run_id, status, rows, audit_state_json is not None,
+    )
 
 
 async def mark_failed(run_id: str, reason: str) -> None:
@@ -176,7 +201,8 @@ async def mark_failed(run_id: str, reason: str) -> None:
     """
     _require_enabled()
     now = _utcnow()
-    await asyncio.to_thread(
+    rows = await db_call(
+        "checkpoint.mark_failed",
         _save,
         run_id,
         {
@@ -187,6 +213,7 @@ async def mark_failed(run_id: str, reason: str) -> None:
             "claimed_by": reason[:64],
         },
     )
+    logger.info("[CHECKPOINT] run_failed run_id=%s reason=%s rows=%s", run_id, reason, rows)
 
 
 # --- recovery ---------------------------------------------------------------------------------------------------
@@ -203,6 +230,10 @@ def _claim(instance_id: str, limit: int) -> list[ClaimedRun]:
     claim_before = now - timedelta(seconds=RUN_CLAIM_EXPIRY_SECONDS)
     claimed: list[ClaimedRun] = []
 
+    logger.debug(
+        "[RECOVERY] claim_scan instance=%s limit=%s stale_before=%s claim_before=%s",
+        instance_id, limit, stale_before.isoformat(), claim_before.isoformat(),
+    )
     with db_session.session_scope() as session:
         rows = (
             session.execute(
@@ -266,4 +297,4 @@ def _claim(instance_id: str, limit: int) -> list[ClaimedRun]:
 async def claim_interrupted_runs(instance_id: str, limit: int = 3) -> list[ClaimedRun]:
     """Claim interrupted runs for this instance. Raises on failure."""
     _require_enabled()
-    return await asyncio.to_thread(_claim, instance_id, limit)
+    return await db_call("checkpoint.claim", _claim, instance_id, limit)

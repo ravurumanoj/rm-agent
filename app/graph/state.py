@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any, TypedDict
 
 from app.schemas.agent_io import AgentResult, AgentTask
+from app.schemas.hitl import HitlAnswer
 from app.schemas.orchestrator import (
     ExecutionPlan,
     ExtractedEntities,
@@ -26,6 +27,11 @@ def append_trace(left: list[str] | None, right: list[str] | None) -> list[str]:
 def append_refetch_history(
     left: list[RefetchInstruction] | None, right: list[RefetchInstruction] | None
 ) -> list[RefetchInstruction]:
+    return [*(left or []), *(right or [])]
+
+
+def append_hitl(left: list[HitlAnswer] | None, right: list[HitlAnswer] | None) -> list[HitlAnswer]:
+    """Everything settled with the RM this turn, in the order it was settled; agents of one stage append too."""
     return [*(left or []), *(right or [])]
 
 
@@ -77,6 +83,11 @@ class GraphState(TypedDict, total=False):
     sufficiency: SufficiencyVerdict | None
     replan_count: int
     refetch_history: Annotated[list[RefetchInstruction], append_refetch_history]
+
+    # Human in the loop: what the RM was asked mid-turn and what was decided. Every later node reads these, so
+    # an answer is never lost in a prompt string, and the final answer can say what it assumed.
+    hitl_records: Annotated[list[HitlAnswer], append_hitl]
+    hitl_rounds: int  # questions already put to the RM this turn; capped by HITL_MAX_ROUNDS_PER_TURN
 
     # Output
     # Written only when the sufficiency check and the answer run in parallel (PARALLEL_SUFFICIENCY_AND_FINAL):

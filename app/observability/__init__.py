@@ -10,7 +10,8 @@ Integration in four steps:
                                             backend="arize", space_id=SPACE_ID, api_key=API_KEY,
                                             content_mode="full"))  # full | short | partial | off, see content.py
     configure_logging(service_name="my-app", log_format="json", loggers=["my_app"],
-                      log_file="logs/app.log", audit_log_file="logs/audit.log")
+                      log_file="logs/app.log", audit_log_file="logs/audit.log",
+                      library_loggers=["opentelemetry"])  # export failures in the app's own log stream
 
 2. Entry point of each query: bind identity, open the root span (always a new trace)
     with query_context(correlation_id=request_id, session_id=chat_id, user_id=user_id):
@@ -27,7 +28,8 @@ Integration in four steps:
         record_llm_response(span, output=text, usage=normalize_token_usage(raw_usage), messages=msgs)
     A handled failure: record_failure(span, exc, where="router fell back to the default route")
     Token totals of a block: with track_token_usage() as usage: ...; set_attributes(span, usage.attributes("app.x"))
-    (start_trace does this for the whole query; quiet_llm_spans() records a block's LLM calls without content)
+    (start_trace does this for the whole query; quiet_llm_spans() records a block's LLM calls without content,
+     no_llm_spans() without a span at all)
 
 4. Shutdown
     shutdown_observability()
@@ -58,6 +60,7 @@ from app.observability.content import (
 from app.observability.conventions import Attr, LogField, LogStream, SpanKind, SpanName
 from app.observability.llm import (
     estimate_token_usage,
+    no_llm_spans,
     normalize_token_usage,
     quiet_llm_spans,
     record_llm_response,
@@ -121,6 +124,7 @@ __all__ = [
     "get_tracer",
     "mark_error",
     "new_correlation_id",
+    "no_llm_spans",
     "normalize_token_usage",
     "query_context",
     "quiet_llm_spans",

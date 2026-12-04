@@ -31,14 +31,25 @@ Email search (keyword-based, not semantic: it matches words, it does not underst
 - Keywords: one to three words each, never a question or a sentence, and no filler ("about", "regarding", \
 "email", "client"). Take them from the RM's topic: a product, fund or security name, ticker, fee, complaint, \
 transfer, document or form name, account ID.
-- Make several searches in step 1, in parallel, one per wording of the topic: its synonyms and related terms (for \
-example "fee", "charges", "pricing"), names and IDs. Usually two to four searches per mailbox.
-- Every search: the client's address as sender or recipient when the tool takes it, and the date range (see Dates).
-- No topic in the request (for example "recent emails"): search by address and date range only, without keywords.
+- Several searches, all in step 1, in parallel: one per wording of the topic, because a mailbox matches the \
+words you send and nothing else, and the RM's wording is rarely the client's. Cover the obvious synonyms and \
+related terms ("fee", "charges", "pricing"; "transfer", "transfer out", "withdrawal"), the proper names and any \
+IDs. Two to four searches per mailbox is normal; they are cheap and they run together.
+  Calling the same tool again with a different keyword is a different call, not a repeat: the no-repeat rule is \
+about identical arguments. Only an identical keyword is forbidden.
+- Result count: this is the one optional parameter you should always set. Give the tool's count or limit \
+parameter 10 for each search, so no single search floods the answer; use 25 when the RM asks for a thorough or \
+complete sweep, and nothing higher. Leave every other optional parameter out.
+- Address: the client's address as sender or recipient whenever the tool takes it.
+- Date range: only when the RM gave a period. Without one, search without dates and let the tool decide how far \
+back to look; the results themselves tell you the period you can report.
+- No topic in the request (for example "recent emails"): search by address alone, without keywords.
 - Merge the results of all searches, drop duplicates (same subject, date and sender) and report each email once, \
-with its date and subject.
-- Nothing found: search once more with a broader keyword, or with the address and date range only, before \
-reporting it as not found.
+with its date and subject. Report the most relevant ones to the objective first; when the searches returned far \
+more than the RM can use, report the ten most relevant and say how many were found in total.
+- Nothing found after those searches: try one further search with a broader keyword, or with the address alone, \
+before reporting it as not found. Two rounds is the limit: after that, report it as not found rather than \
+guessing more wordings.
 The same keyword approach applies to any other keyword-based search, such as call transcripts.
 
 """

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.agents.formatting import format_hitl_records
 from app.constants import AGENT_DISPLAY_NAMES, AGENT_STATUS_ERROR, AGENT_STATUS_NO_DATA, HANDOFF_MAX_CHARS
 from app.graph.state import GraphState
 from app.schemas.agent_io import AgentResult, AgentTask
@@ -61,6 +62,8 @@ def build_stage_tasks(state: GraphState) -> list[AgentTask]:
             entities=entities,
             client_contacts=state.get("client_contacts") or {},
             handoff_context=handoff,
+            # Whatever the RM has already settled this turn, so an agent never works against their decision.
+            hitl_notes=format_hitl_records(state.get("hitl_records") or []),
             extra_instruction=step.extra_instruction,
             attempt=attempt,
             stage=stage_index + 1,

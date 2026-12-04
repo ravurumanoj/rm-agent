@@ -61,7 +61,11 @@ answer must keep them.
 
 ## Step 3. Choose the verdict: the first that applies
 1. ask_human: what is missing can only come from the RM, for example several clients, portfolios or meetings \
-match and the RM must choose, or an ID the RM gave returned no record and may be mistyped. Fill human_question.
+match and the RM must choose, or an ID the RM gave returned no record and may be mistyped. Fill human_question. \
+The RM is asked inside this turn and answers on a card, so when the candidates are already known, list them in \
+human_question.options, each one a complete answer on its own; set default_option only when going ahead on \
+that assumption would plainly be what the RM wants. Never ask about anything <settled_with_rm> already shows \
+as answered: use what was decided there.
 2. replan: only when the request was misread, so the right data was never asked for, and re-fetch attempts \
 remain ({replan_count} of {max_replans} used). That is the case when:
    - a part of the request was given to no agent, or an agent the request needs did not run;
@@ -73,14 +77,21 @@ gives the corrected objective in full (what to retrieve, for which client and ex
 which period) and the result expected, different from the previous attempts.
    Never replan because a lookup failed: a call that timed out, is temporarily unavailable, was skipped, was \
 rejected or hit an access or entitlement error, or an agent that stopped, as listed in <retrieval_issues>. \
-Retrying in the same turn does not fix it and only delays the answer. Never replan for "no data" results either \
-(the source has nothing; that is an answer, not a failure), or for an approach that already failed the same way.
+Retrying in the same turn does not fix it and only delays the answer. Never replan for the empty lookups in \
+<lookups_with_no_data> either (the source ran and has nothing; that is an answer, not a failure), or for an \
+approach that already failed the same way. The one exception is scope: if such a lookup searched the wrong IDs \
+or a period the RM did not ask for, that is a misread request, so replan and say in the instruction exactly \
+which IDs and which period to use instead.
 3. partial: gaps remain that another round cannot fix: the failed lookups in <retrieval_issues>, no data, not \
 entitled, or no attempts left, whether or not other evidence is usable. Choose partial, not replan, even when \
 every lookup failed. List each gap in data_gaps in the RM's terms (which data, for which client, portfolio or \
 period) with the reason in plain words (the source took too long to respond, is temporarily unavailable, refused \
 access, has no record, or its connector is not connected for the RM: name that connector), so the final answer \
-can say exactly what is missing and why.
+can say exactly what is missing and why. For a gap that is simply "the source has no record", take the scope \
+from the matching line in <lookups_with_no_data> and put it in the gap: the exact IDs and the exact period as \
+dates ("no transactions recorded for 55501 between 2026-01-01 and 2026-12-03"), so the RM is told what was \
+searched and not only that nothing was found. Where that line carries no date argument, say the search was not \
+bounded by a date rather than naming one.
 4. sufficient: every part of the request is covered by grounded, cited evidence.
 Items in guardrail_issues or conflicts do not block sufficient or partial: the final answer excludes or discloses \
 them. Be strict on grounding, citations and guardrails, but do not demand detail the RM did not ask for. Judge \
@@ -122,4 +133,13 @@ SUFFICIENCY_USER_TEMPLATE = """\
 
 <retrieval_issues>
 {retrieval_issues}
-</retrieval_issues>"""
+</retrieval_issues>
+
+<lookups_with_no_data>
+{empty_lookups}
+</lookups_with_no_data>
+(Searches that ran cleanly and found nothing, with exactly what each one asked for. Never a reason to replan.)
+
+<settled_with_rm>
+{settled_with_rm}
+</settled_with_rm>"""

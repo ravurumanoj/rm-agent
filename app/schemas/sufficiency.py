@@ -70,6 +70,21 @@ class HumanQuestion(BaseModel):
     question: str = Field(..., description="One concise question for the RM that names what is already known.")
     missing_fields: list[str] = Field(default_factory=list, description="Fields needed, e.g. 'portfolio_id'.")
     reason: str = Field(default="", description="Why the information is needed.")
+    options: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Two to five short choices the RM can pick from, each a complete answer in itself. Fill this "
+            "whenever the answer is a choice between candidates you can already name (which client, which "
+            "portfolio, which meeting). Leave empty when the RM has to type the answer."
+        ),
+    )
+    default_option: str = Field(
+        default="",
+        description=(
+            "The option to assume, word for word from options, if the RM does not answer in time. Leave empty "
+            "unless going ahead on that assumption is plainly safe."
+        ),
+    )
 
 
 class SufficiencyVerdict(BaseModel):

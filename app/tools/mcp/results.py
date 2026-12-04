@@ -4,6 +4,11 @@ The content the model reads is the server's own text. Sources: when the tool car
 (listPath, titlePath / titleTemplate, detailsPath) there is one source per record; otherwise one source for the
 call. A record that carries a real link (e.g. an Outlook email's webLink) puts it on its source; records without
 one (e.g. AAA, Fano) are static content citations (title and excerpt, no link).
+
+A call-level source describes the call instead of a document, because that is all there is to cite: the tool,
+and the values that make this call different from the next one - the account, the period, the limit. They are
+read off the call by app/services/call_descriptor.py, against the field spec in app/constants.py, and never
+from the model. Such a source carries no link: it answers with figures, not with something to open.
 """
 
 from __future__ import annotations
@@ -15,6 +20,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.components.react.models import SourceItem, ToolOutput
+from app.constants import ACCESS_VALIDATION_KEY, CITATION_FIELDS
+from app.services.call_descriptor import describe_call, format_card, format_title
 
 _TEMPLATE_FIELD = re.compile(r"\{([A-Za-z0-9_.]+)\}")
 _EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]")
@@ -30,6 +37,18 @@ class McpCallResult:
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+def _access_validation(data: Any) -> dict[str, Any] | None:
+    """The server's own report on what the caller was allowed to see, when the payload carries one.
+
+    Kept apart from the text because a result this large is later condensed, and the report must survive that:
+    it is what tells the turn to go back to the RM about the records it could not read.
+    """
+    if not isinstance(data, dict):
+        return None
+    access = data.get(ACCESS_VALIDATION_KEY)
+    return access if isinstance(access, dict) else None
 
 
 def result_from_response(response: Any) -> McpCallResult:
@@ -90,22 +109,31 @@ def to_tool_output(
     tool_name: str,
     arguments: dict[str, Any],
     reference_mapping: dict[str, Any] | None = None,
+    input_schema: dict[str, Any] | None = None,
 ) -> ToolOutput:
     text = result.text.strip()
     if not text:
         return ToolOutput(content="", sources=[])
     mapping = reference_mapping or {}
-    title = f"{connector}: {tool_name.replace('_', ' ')}" if connector else tool_name.replace("_", " ")
     data = _parse(text)
+    access = _access_validation(data)
     list_path = mapping.get("listPath")
+    # What this call can say about itself; also the fallback title of a mapped record that has none.
+    descriptor = describe_call(
+        tool_name=tool_name, connector=connector, arguments=arguments, response=data,
+        input_schema=input_schema, fields=CITATION_FIELDS,
+    )
+    title = format_title(descriptor)
 
     if data is None or not (list_path or mapping.get("titlePath") or mapping.get("titleTemplate")):
-        # No mapping for this tool (or plain text): one source for the whole result.
-        record = data if isinstance(data, dict) else {}
+        # No mapping for this tool (or plain text): one source for the whole result, describing the call. The
+        # result is kept as the preview only when the call itself filled no field at all.
         return ToolOutput(
             content=text,
-            sources=[SourceItem(source_id=f"{tool_name}:{_digest(arguments)}", title=title, uri=_url(record),
-                                snippet=text[:_SNIPPET_CHARS], source=connector)],
+            access_validation=access,
+            sources=[SourceItem(source_id=f"{tool_name}:{_digest(arguments)}", title=title, uri="",
+                                snippet=format_card(descriptor, fallback=text[:_SNIPPET_CHARS]),
+                                source=connector)],
         )
 
     records = _path(data, list_path) if list_path else data
@@ -132,4 +160,4 @@ def to_tool_output(
                 source=connector,
             )
         )
-    return ToolOutput(content=text, sources=sources)
+    return ToolOutput(content=text, sources=sources, access_validation=access)

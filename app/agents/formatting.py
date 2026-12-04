@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.components.resilience import AUTH_REQUIRED, CIRCUIT_OPEN, TIMED_OUT, ErrorKind
+from app.components.resilience import AUTH_REQUIRED, CIRCUIT_OPEN, ENTITLEMENT_DENIED, TIMED_OUT, ErrorKind
 from app.constants import AGENT_DISPLAY_NAMES, AGENT_ORDER, AGENT_TERMINATED_TIMEOUT
 from app.schemas.agent_io import AgentResult
+from app.schemas.hitl import HitlAnswer
 from app.schemas.orchestrator import ExecutionPlan, ExtractedEntities
 from app.schemas.sufficiency import RefetchInstruction, SufficiencyVerdict
 from app.services.citations import strip_source_ref_tokens
@@ -25,6 +26,9 @@ def format_entities(entities: ExtractedEntities) -> str:
         lines.append(f"- time_range: {entities.time_range}")
     if entities.topics:
         lines.append(f"- topics: {', '.join(entities.topics)}")
+    if entities.proceed_with_partial_scope:
+        # Shown so a later pass keeps it, and knows the missing IDs were asked for and never came.
+        lines.append("- proceed_with_partial_scope: true (the RM was asked for the rest and did not answer)")
     return "\n".join(lines) or "- none specified"
 
 
@@ -136,6 +140,12 @@ def format_retrieval_issues(results: dict[str, AgentResult]) -> str:
                     connectors_reported.add(connector)
                     lines.append(f"- {name}: CONNECTOR NOT CONNECTED - {record.error}")
                 continue
+            if record.error_kind == ENTITLEMENT_DENIED:
+                # Kept per call, not per connector: which records were withheld is the useful part, and it
+                # differs call by call. Marked distinctly so the answer never offers the Connect button here.
+                asked = ", ".join(f"{key}={_clip(value, 80)}" for key, value in record.arguments.items())
+                lines.append(f"- {name}: DATA NOT AVAILABLE TO THIS USER - {record.tool_name}({asked})")
+                continue
             asked = ", ".join(f"{key}={_clip(value, 80)}" for key, value in record.arguments.items())
             why = _FAILED_CALL_PHRASES.get(record.error_kind or "") or (
                 f"was rejected: {_clip(record.error or 'no details', 160)}"
@@ -148,6 +158,28 @@ def format_retrieval_issues(results: dict[str, AgentResult]) -> str:
                 else "stopped after a technical problem"
             )
             lines.append(f"- {name}: the lookup {how}; anything it did not return is unavailable")
+    return "\n".join(lines) or "(none)"
+
+
+def format_empty_lookups(results: dict[str, AgentResult]) -> str:
+    """Every lookup that worked and found nothing, with exactly what it asked for; "(none)" when all found data.
+
+    Deliberately separate from format_retrieval_issues: a source with no record is an answer, not a failure, and
+    the two must never be written to the RM the same way. What makes it a usable answer is the scope - which IDs,
+    which period - so the arguments are carried through verbatim. They are the tool's own, so they hold the dates
+    the agent actually sent; a call with no date argument is itself the answer that nothing bounded the search.
+
+    Read by the sufficiency check, so a genuinely empty source is reported as a gap with its scope instead of
+    being re-fetched, and by the final answer, which tells the RM what was searched before saying nothing came back.
+    """
+    lines = []
+    for agent in sorted(results, key=AGENT_ORDER.index):
+        name = AGENT_DISPLAY_NAMES.get(agent, agent)
+        for record in results[agent].tool_calls:
+            if not record.no_data:
+                continue
+            asked = ", ".join(f"{key}={_clip(value, 80)}" for key, value in record.arguments.items())
+            lines.append(f"- {name}: {record.tool_name}({asked or 'no arguments: the source applied its own defaults'})")
     return "\n".join(lines) or "(none)"
 
 
@@ -179,10 +211,27 @@ def format_sufficiency_report(verdict: SufficiencyVerdict | None) -> str:
     if verdict.human_question is not None:
         human = verdict.human_question
         lines.append(f"Needed from RM: {human.question} (fields: {', '.join(human.missing_fields) or 'n/a'}; {human.reason})")
+        if human.options:
+            default = f"; assume '{human.default_option}' if unanswered" if human.default_option else ""
+            lines.append(f"Offer these choices: {'; '.join(human.options)}{default}")
     if verdict.data_gaps:
         lines.append(
             "Data gaps (state each in one short plain sentence where the data would have appeared; never a section, "
             "callout or guessed content; for a procedure part the documents do not cover, one line saying they do "
             "not specify it): " + "; ".join(verdict.data_gaps)
         )
+    return "\n".join(lines)
+
+
+def format_hitl_records(records: list[HitlAnswer]) -> str:
+    """What the RM has already settled this turn, for every prompt that runs after they settled it.
+
+    Each line is the question and what is being used, so nothing downstream asks again or quietly works to a
+    different assumption. Empty when nothing has been asked.
+    """
+    if not records:
+        return ""
+    lines = ["Already settled with the RM this turn (treat as given; do not ask again):"]
+    for record in records:
+        lines.append(f"- Asked: {record.question}\n  Using: {record.describe()}")
     return "\n".join(lines)

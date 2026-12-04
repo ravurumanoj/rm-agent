@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.agents.final_agent import FinalAgent
+from app.agents.final_agent import FinalAgent, select_cited_references
 from app.agents.sufficiency import SufficiencyAgent, is_unverified, unverified_verdict
 from app.constants import (
+    AGENT_ADMIN,
+    FALLBACK_FINAL_ANSWER,
+    NODE_ADMIN_DIRECT,
     NODE_FINAL_AGENT,
     NODE_FINAL_DRAFT,
     NODE_ORCHESTRATOR,
@@ -28,12 +31,13 @@ from app.graph.edges import next_after_sufficiency
 from app.graph.nodes.common import NodeFn, traced_node
 from app.graph.state import GraphState
 from app.graph.step_text import evidence_tokens, volume_phrase
+from app.schemas.agent import CitationItem
 from app.schemas.orchestrator import ExtractedEntities
 from app.utils.humanize import plural
 from app.services.map_reduce import consolidate_tool_outputs
 from app.services.observability import record_sufficiency_verdict
 from app.services.output_reducer import build_evidence, reduce_agent_results
-from app.utils.logger import logger
+from app.utils.logger import logger, preview
 
 
 def describe_evidence(update: dict[str, Any]) -> str:
@@ -170,6 +174,51 @@ def make_final_node(agent: FinalAgent) -> NodeFn:
         }
 
     return final_node
+
+
+# --- the administrative agent's answer, delivered as it stands (ADMIN_DIRECT_ANSWER) ------------------------------
+
+
+@traced_node(NODE_ADMIN_DIRECT, describe=describe_final, failed_when=_answer_degraded)
+async def admin_direct_node(state: GraphState) -> dict[str, Any]:
+    """Make the administrative agent's answer the turn's answer. No LLM call and no I/O.
+
+    Reached only when the whole turn was planned for that agent and its one call came back with an answer
+    (app/graph/edges.py: next_after_stage_join, app/graph/direct_answer.py), so there is nothing here to merge,
+    weigh or write: the assistant already answered the RM's question in prose, with its sources.
+
+    The evidence is still built, exactly as reduce_outputs builds it minus the map-reduce consolidation. That
+    one pass is what registers the sources, so the answer carries the same [sourceN] markers and the same
+    numbered references it would have carried the long way round - and the state a later reader sees (the
+    checkpoint, the audit record, the evaluators) has the same shape as on any other turn.
+    """
+    reduced = build_evidence(state.get("agent_results") or {})
+    text = (reduced.answers.get(AGENT_ADMIN) or "").strip()
+    if not text:
+        # Unreachable through the edge, which requires a non-empty summary; only an answer that was nothing but
+        # source tokens could empty it here. Say so rather than deliver a blank reply.
+        logger.error("[ADMIN-DIRECT] empty_answer references=%s; sending the fallback reply", len(reduced.references))
+        return {
+            "evidence": reduced.evidence,
+            "citation_references": reduced.references,
+            "final_output": FALLBACK_FINAL_ANSWER,
+            "citations": [],
+            "outcome": OUTCOME_DEGRADED,
+            "node_trace": [f"{NODE_ADMIN_DIRECT}:empty"],
+        }
+    cited = select_cited_references(text, reduced.references)
+    logger.info(
+        "[ADMIN-DIRECT] answered references=%s cited=%s reply_length=%s reply=%s",
+        len(reduced.references), len(cited), len(text), preview(text),
+    )
+    return {
+        "evidence": reduced.evidence,
+        "citation_references": reduced.references,
+        "final_output": text,
+        "citations": [CitationItem(**ref).model_dump() for ref in cited],
+        "outcome": OUTCOME_ANSWER,
+        "node_trace": [f"{NODE_ADMIN_DIRECT}:{len(cited)}"],
+    }
 
 
 # --- parallel sufficiency check and answer (PARALLEL_SUFFICIENCY_AND_FINAL) ---------------------------------------

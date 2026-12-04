@@ -114,6 +114,14 @@ def init_db() -> None:
         logger.debug("[DB] init_skipped reason=POSTGRES_ENABLED=false")
         return
 
+    # Never the connection string: it carries the password. Host, port, database and user are what identifies
+    # which server a deployment actually talks to, which is the usual thing to get wrong.
+    logger.info(
+        "[DB] init_started host=%s port=%s database=%s user=%s connect_timeout_s=%s echo=%s",
+        settings.POSTGRES_HOST, settings.POSTGRES_PORT, settings.POSTGRES_DATABASE, settings.POSTGRES_USER,
+        settings.DB_CONNECT_TIMEOUT_SECONDS, settings.DB_ECHO,
+    )
+
     if not ping_db():
         # Unreachable most often means the database was never created, so try that before giving up on it.
         try:
@@ -126,6 +134,7 @@ def init_db() -> None:
     from app.db import models  # noqa: F401  (ensure models are registered)
 
     Base.metadata.create_all(bind=engine)
+    logger.info("[DB] tables_ready tables=%s", sorted(Base.metadata.tables))
 
 
 def ping_db() -> bool:
@@ -137,5 +146,12 @@ def ping_db() -> bool:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         return True
-    except Exception:
+    except Exception as exc:
+        # The caller only ever sees True/False, so without this line a database the app cannot reach shows up as
+        # "degraded" with nothing anywhere saying why. DEBUG, not WARNING: /health calls this on every probe, and
+        # startup calls it on a database it may be about to create, where a failure is expected.
+        logger.debug(
+            "[DB] ping_failed host=%s database=%s error=%s: %s",
+            settings.POSTGRES_HOST, settings.POSTGRES_DATABASE, type(exc).__name__, exc,
+        )
         return False

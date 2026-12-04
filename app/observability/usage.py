@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 _MAX_FAILURE_REASONS = 5
+_MAX_MODELS = 8
 
 
 @dataclass
@@ -27,6 +28,15 @@ class TokenUsage:
     total: int = 0
     estimated: bool = False  # at least one call's counts were estimated because the provider reported none
     failure_reasons: list[str] = field(default_factory=list)  # distinct reasons of failed calls (first few)
+    # Models that actually answered inside the block, in the order they were first used. The first is what the
+    # block ran on and the rest are fallbacks it fell back to, which is the only honest answer to "which model
+    # answered this": the model asked for is not always the one that replied.
+    models: list[str] = field(default_factory=list)
+
+    @property
+    def model(self) -> str:
+        """The block's own model: the first that answered. "" when no call completed."""
+        return self.models[0] if self.models else ""
 
     def attributes(self, prefix: str) -> dict[str, Any]:
         """The totals as span attributes under prefix, e.g. app.query.token_count.total."""
@@ -36,6 +46,7 @@ class TokenUsage:
             f"{prefix}.token_count.completion": self.completion,
             f"{prefix}.token_count.total": self.total,
             f"{prefix}.token_count.estimated": self.estimated,
+            f"{prefix}.models": list(self.models),
         }
 
 
@@ -56,8 +67,11 @@ def track_token_usage() -> Generator[TokenUsage]:
             pass
 
 
-def add_token_usage(counts: Mapping[str, int] | None, *, estimated: bool = False) -> None:
-    """One completed LLM call: its counts ({"prompt", "completion", "total"}) are added to every open block."""
+def add_token_usage(counts: Mapping[str, int] | None, *, estimated: bool = False, model: str = "") -> None:
+    """One completed LLM call: its counts ({"prompt", "completion", "total"}) are added to every open block.
+
+    `model` is the model that answered; each block keeps the distinct ones it saw, in first-use order.
+    """
     counts = counts or {}
     prompt, completion = counts.get("prompt", 0), counts.get("completion", 0)
     for usage in _open_blocks.get():
@@ -66,6 +80,8 @@ def add_token_usage(counts: Mapping[str, int] | None, *, estimated: bool = False
         usage.completion += completion
         usage.total += counts.get("total", prompt + completion)
         usage.estimated = usage.estimated or estimated
+        if model and model not in usage.models and len(usage.models) < _MAX_MODELS:
+            usage.models.append(model)
 
 
 def query_token_usage() -> TokenUsage | None:

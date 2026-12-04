@@ -1,9 +1,19 @@
 """Where this app applies the generic map-reduce component, and with which goal.
 
-Level 1 (agent): large tool results are consolidated before they enter the agent's conversation, for the agent's
-task and the RM's question. Level 2 (evidence): after all agents ran, when the evidence is too large, the largest
-tool outputs are consolidated one by one for the RM's question (never the firm's document answers), and the
-evidence is rendered again from them. Both flag unverified figures and report unprocessed parts.
+Three checks, each on what the one before it left, so nothing large is carried any further than it has to be:
+
+* Level 1, one tool result (reduce_large_observations): as each step's results come back, a result too large on
+  its own — or a step that would fill the agent's share of the context window — is consolidated before it enters
+  the agent's conversation. The results that need it are consolidated together.
+* Level 1.5, one agent's results (consolidate_agent_outputs): when the agent's run is over, its results together
+  may still be too large even though each one passed level 1. It runs inside the agent, so agents in the same
+  stage do this at the same time instead of leaving it all to the one node that comes after them.
+* Level 2, the merged evidence (consolidate_tool_outputs): once every agent has run, the largest tool outputs
+  are consolidated for the RM's question (never the firm's document answers) until the evidence fits, and the
+  evidence is rendered again from them.
+
+Every level consolidates whole tool outputs, one output per reduction, so each keeps its own [sourceN] markers.
+All of them flag unverified figures and report unprocessed parts.
 """
 
 from __future__ import annotations
@@ -16,8 +26,9 @@ from app.components.map_reduce import MapReduceConfig, MapReduceResult, MapReduc
 from app.components.react.models import ToolOutput
 from app.components.react.tool_executor import ExecutedCall
 from app.config import settings
-from app.constants import AGENT_ADMIN
+from app.constants import AGENT_ADMIN, MAP_REDUCE_BUDGET_RESERVE_SECONDS, MAP_REDUCE_DEFAULT_PARALLEL
 from app.schemas.agent_io import AgentResult
+from app.utils.timeouts import remaining_seconds
 from app.observability import (
     SpanKind,
     SpanName,
@@ -31,11 +42,29 @@ from app.observability import (
 )
 from app.utils.logger import logger
 
-LEVEL_AGENT = "agent"
-LEVEL_EVIDENCE = "evidence"
+LEVEL_AGENT = "agent"  # one tool result, inside the agent's loop
+LEVEL_AGENT_TOTAL = "agent_total"  # one agent's results together, once its run is over
+LEVEL_EVIDENCE = "evidence"  # the merged evidence of every agent
 
 # One step span per reduction, named after what it condenses.
-_STEP_NAMES = {LEVEL_AGENT: "map_reduce_tool_output", LEVEL_EVIDENCE: "map_reduce_evidence"}
+_STEP_NAMES = {
+    LEVEL_AGENT: "map_reduce_tool_output",
+    LEVEL_AGENT_TOTAL: "map_reduce_agent_output",
+    LEVEL_EVIDENCE: "map_reduce_evidence",
+}
+
+
+def max_parallel() -> int:
+    """Calls one reduction may have in flight: what the deployment configured, else the app's own default.
+
+    MAP_REDUCE_MAX_PARALLEL is only consulted when it was actually set (in .env or the environment). Left unset,
+    the app uses MAP_REDUCE_DEFAULT_PARALLEL, which is higher than that field's own default: the old value was
+    chosen when every blocking call shared one thread pool of five or six, where raising the number only moved
+    the queue somewhere else. A deployment that sets the value still decides, in either direction.
+    """
+    if "MAP_REDUCE_MAX_PARALLEL" in settings.model_fields_set:
+        return settings.MAP_REDUCE_MAX_PARALLEL
+    return MAP_REDUCE_DEFAULT_PARALLEL
 
 
 def build_summarizer(llm: Any) -> MapReduceSummarizer:
@@ -44,7 +73,7 @@ def build_summarizer(llm: Any) -> MapReduceSummarizer:
         MapReduceConfig(
             trigger_tokens=settings.MAP_REDUCE_TRIGGER_TOKENS,
             chunk_tokens=settings.MAP_REDUCE_CHUNK_TOKENS,
-            max_parallel=settings.MAP_REDUCE_MAX_PARALLEL,
+            max_parallel=max_parallel(),
             max_depth=settings.MAP_REDUCE_MAX_DEPTH,
             chars_per_token=settings.MAP_REDUCE_CHARS_PER_TOKEN,
         ),
@@ -66,13 +95,19 @@ async def traced_reduce(
     mark it failed.
     """
     prompt = content_value({"app.map_reduce.goal": goal, "app.map_reduce.context": context or None}) or {}
+    # What is left of the node's own deadline, less a reserve to finish up in. Spending the lot would mean being
+    # cancelled mid-call, and a cancelled map-reduce returns nothing at all: every extract already paid for is
+    # lost, and the step falls back to the raw content it was called to condense.
+    budget = remaining_seconds(reserve=MAP_REDUCE_BUDGET_RESERVE_SECONDS)
     with start_span(
         SpanName.step(_STEP_NAMES.get(level, "map_reduce")),
         kind=SpanKind.CHAIN,
         attributes={"app.map_reduce.level": level, "app.map_reduce.target": target, **prompt},
         input_value=content,
     ) as span, track_token_usage() as usage, quiet_llm_spans():
-        result = await summarizer.reduce(content, goal=goal, context=context, force=True)
+        result = await summarizer.reduce(
+            content, goal=goal, context=context, force=True, budget_seconds=budget
+        )
         set_attributes(
             span,
             {
@@ -117,6 +152,10 @@ async def reduce_large_observations(
 
     "Filling": the conversation so far plus this step's results exceed MAP_REDUCE_AGENT_CONTEXT_SHARE of the
     window. Results under MAP_REDUCE_MIN_TOKENS are never touched.
+
+    The results that need it are chosen first and then consolidated together, not one after another: a step that
+    brings back three large results is the normal case, and reducing them in turn made the agent wait for the sum
+    of three map-reduces when they could have run at once.
     """
     summarizer = build_summarizer(llm)
     budget = int(settings.MAP_REDUCE_CONTEXT_WINDOW_TOKENS * settings.MAP_REDUCE_AGENT_CONTEXT_SHARE)
@@ -126,17 +165,36 @@ async def reduce_large_observations(
         if item.record is not None and item.record.output is not None and not item.record.no_data
     }
     used = int(conversation_chars / summarizer.config.chars_per_token) + sum(sizes.values())
-    result = list(executed)
+
+    # Picked before anything runs, largest first, each one assumed to shrink to nothing: the smallest set whose
+    # removal would bring the step back inside the budget.
+    targets: list[int] = []
+    room = used
     for index in sorted(sizes, key=sizes.get, reverse=True):
         size = sizes[index]
-        if size < settings.MAP_REDUCE_MIN_TOKENS or (size <= summarizer.config.trigger_tokens and used <= budget):
+        if size < settings.MAP_REDUCE_MIN_TOKENS or (size <= summarizer.config.trigger_tokens and room <= budget):
             break
-        item = executed[index]
-        reduced = await traced_reduce(
-            summarizer, item.record.output.content, goal=goal, context=context, level=LEVEL_AGENT, target=item.record.tool_name
+        targets.append(index)
+        room -= size
+    if not targets:
+        return executed
+
+    logger.info(
+        "[MAP_REDUCE] level=agent step_results=%s consolidating=%s tokens=%s budget=%s",
+        len(sizes), [executed[index].record.tool_name for index in targets], used, budget,
+    )
+    reduced = await asyncio.gather(
+        *(
+            traced_reduce(
+                summarizer, executed[index].record.output.content, goal=goal, context=context,
+                level=LEVEL_AGENT, target=executed[index].record.tool_name,
+            )
+            for index in targets
         )
-        result[index] = _replace_output(item, reduced)
-        used -= size - summarizer.tokens(result[index].observation)
+    )
+    result = list(executed)
+    for index, outcome in zip(targets, reduced):
+        result[index] = _replace_output(executed[index], outcome)
     return result
 
 
@@ -166,7 +224,11 @@ def _replace_output(item: ExecutedCall, reduced: MapReduceResult) -> ExecutedCal
     output = item.record.output
     record = item.record.model_copy(
         update={
-            "output": ToolOutput(content=reduced.text, sources=output.sources),
+            # access_validation is carried over: it is the source's report on what it refused, and condensing
+            # the text must not lose it (app/services/access_review.py acts on it).
+            "output": ToolOutput(
+                content=reduced.text, sources=output.sources, access_validation=output.access_validation
+            ),
             "reduced_from_tokens": reduced.input_tokens,
             "map_reduced": reduced.reduced,
         }
@@ -191,6 +253,7 @@ async def consolidate_tool_outputs(
     objectives: dict[str, str],
     context: str,
     evidence_tokens: int,
+    level: str = LEVEL_EVIDENCE,
 ) -> tuple[dict[str, AgentResult], int]:
     """Consolidate the largest tool outputs for the RM's question until the evidence fits the trigger.
 
@@ -231,14 +294,21 @@ async def consolidate_tool_outputs(
             batch.append(candidates.pop(0))
             room -= batch[-1][0]
         reduced = await asyncio.gather(
-            *(_reduce_tool_output(summarizer, updated, agent, index, resolved_query, objectives, context)
+            *(_reduce_tool_output(summarizer, updated, agent, index, resolved_query, objectives, context, level)
               for _, agent, index in batch)
         )
         for (size, agent, index), result in zip(batch, reduced):
             record = updated[agent].tool_calls[index]
             updated[agent].tool_calls[index] = record.model_copy(
                 update={
-                    "output": ToolOutput(content=result.text, sources=record.output.sources),
+                    # access_validation is carried over for the same reason as at level 1: it is the source's
+                    # own report of what it refused this user, and condensing the text must not lose it from
+                    # the record (it is what the audit trail shows for a partly refused call).
+                    "output": ToolOutput(
+                        content=result.text,
+                        sources=record.output.sources,
+                        access_validation=record.output.access_validation,
+                    ),
                     "reduced_from_tokens": result.input_tokens,
                     "map_reduced": result.reduced,
                 }
@@ -256,6 +326,7 @@ async def _reduce_tool_output(
     resolved_query: str,
     objectives: dict[str, str],
     context: str,
+    level: str = LEVEL_EVIDENCE,
 ) -> MapReduceResult:
     record = results[agent].tool_calls[index]
     goal = (
@@ -265,6 +336,68 @@ async def _reduce_tool_output(
         "Keep what answering the question needs, including the inputs of any calculation it implies."
     )
     return await traced_reduce(
-        summarizer, record.output.content, goal=goal, context=context, level=LEVEL_EVIDENCE,
+        summarizer, record.output.content, goal=goal, context=context, level=level,
         target=f"{agent}.{record.tool_name}",
     )
+
+
+# --- level 1.5: one agent's own results, as soon as its run is over -----------------------------------------
+
+
+def agent_output_tokens(result: AgentResult) -> int:
+    """How much this agent's tool results come to together, the figure level 1.5 decides on."""
+    sizer = build_summarizer(None)
+    return sum(
+        sizer.tokens(record.output.content)
+        for record in result.tool_calls
+        if record.output is not None and not record.no_data
+    )
+
+
+async def consolidate_agent_outputs(
+    result: AgentResult,
+    *,
+    llm: Any,
+    resolved_query: str,
+    objective: str,
+    context: str,
+) -> tuple[AgentResult, int]:
+    """Consolidate one agent's results, once its run is over, if together they are over the trigger.
+
+    Level 1 only ever sees one step's results, so an agent can finish well over the trigger without any single
+    result being large enough to have been consolidated. Catching that here, rather than leaving it all to the
+    evidence step, is also the cheaper place for it: agents of a stage run in parallel, so each one condenses its
+    own results at the same time as the others, while the evidence step is one node that everything waits for.
+
+    Returns (result, reductions); the input result is never modified. Never raises — a failed consolidation
+    leaves the results as they are and the evidence step still has its own go at them.
+    """
+    tokens = agent_output_tokens(result)
+    if tokens <= settings.MAP_REDUCE_TRIGGER_TOKENS:
+        logger.debug(
+            "[MAP_REDUCE] level=agent_total agent=%s tokens=%s trigger=%s; nothing to consolidate",
+            result.agent, tokens, settings.MAP_REDUCE_TRIGGER_TOKENS,
+        )
+        return result, 0
+    try:
+        updated, reductions = await consolidate_tool_outputs(
+            {result.agent: result},
+            get_llm=lambda: llm,
+            resolved_query=resolved_query,
+            objectives={result.agent: objective},
+            context=context,
+            evidence_tokens=tokens,
+            level=LEVEL_AGENT_TOTAL,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[MAP_REDUCE] level=agent_total agent=%s failed error=%s: %s; the results are passed on as they are",
+            result.agent, type(exc).__name__, exc,
+        )
+        return result, 0
+    consolidated = updated.get(result.agent, result)
+    logger.info(
+        "[MAP_REDUCE] level=agent_total agent=%s tokens=%s->%s reductions=%s",
+        result.agent, tokens, agent_output_tokens(consolidated), reductions,
+    )
+    return consolidated, reductions

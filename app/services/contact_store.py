@@ -10,13 +10,13 @@ change can be undone.
 
 from __future__ import annotations
 
-import asyncio
 from collections import defaultdict
 from datetime import datetime, timezone
 
 from sqlalchemy import select, update
 
 from app.db import session as db_session
+from app.db.calls import db_call
 from app.db.models import ClientContact
 
 
@@ -66,7 +66,7 @@ def _read(user_id: str, account_ids: list[str]) -> dict[str, list[str]]:
 async def get_emails(user_id: str, account_ids: list[str]) -> dict[str, list[str]]:
     """Active emails per account for this RM; accounts with none are simply absent. Raises on failure."""
     _require_enabled()
-    return await asyncio.to_thread(_read, user_id, account_ids)
+    return await db_call("contact.get_emails", _read, user_id, account_ids)
 
 
 # --- writes -------------------------------------------------------------------------------------------------------
@@ -159,7 +159,7 @@ async def add_email(
 ) -> None:
     """Store an additional address for the account. Raises on failure."""
     _require_enabled()
-    await asyncio.to_thread(_add, user_id, account_id, email, chat_id, message_id, correlation_id)
+    await db_call("contact.add_email", _add, user_id, account_id, email, chat_id, message_id, correlation_id)
 
 
 async def replace_email(
@@ -167,10 +167,10 @@ async def replace_email(
 ) -> None:
     """Make this the account's only active address, superseding whatever was there. Raises on failure."""
     _require_enabled()
-    await asyncio.to_thread(_replace, user_id, account_id, email, chat_id, message_id, correlation_id)
+    await db_call("contact.replace_email", _replace, user_id, account_id, email, chat_id, message_id, correlation_id)
 
 
 async def remove_email(user_id: str, account_id: str, email: str) -> int:
     """Supersede one address. Returns how many rows it affected (0 when it was not on file). Raises on failure."""
     _require_enabled()
-    return await asyncio.to_thread(_remove, user_id, account_id, email)
+    return await db_call("contact.remove_email", _remove, user_id, account_id, email)

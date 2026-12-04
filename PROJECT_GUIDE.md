@@ -423,6 +423,7 @@ continues with what is left (stale summary + the turns it misses, or no history 
 | `ADMIN_CLM_REUSE_CHAT` | `false` | `false`: a new CLM chat per admin query, so earlier questions never shape the answer |
 | `ADMIN_CLM_STOP_CONDITION` | `completedAt` | CLM message field awaited; `completedAt` waits until its references are attached |
 | `ADMIN_AGENT_MAX_RETRIES` | `1` | Retries of a failed CLM call |
+| `ADMIN_ALLOWED_MODELS` (constant, `app/constants.py`) | `("gemma-4-31b-it", "mistral-medium-3-5-0")` | Models the CLM may be asked to answer with, sent as `language_model`. The RM's choice is used when listed, otherwise the first entry. Needs `allowModelSwitching` on the CLM space. Set to `()` to disable |
 
 ### 5.9 Tool retries and circuit breaker
 
@@ -533,7 +534,9 @@ flowchart TD
     S([START]) --> O{orchestrator}
     O -->|greeting| DR[direct_reply] --> E([END])
     O -->|out of scope| SD[safe_decline] --> E
-    O -->|needs clarification| AH[ask_human] --> E
+    O -->|needs clarification| AH[ask_human]
+    AH -->|the RM answered the card| O
+    AH -->|nobody answered| E
     O -->|data request| SDP[stage_dispatch]
     SDP -->|Send per step| PA[portfolio_agent]
     SDP -->|Send| CA[client_interaction_agent]
@@ -543,6 +546,7 @@ flowchart TD
     AA --> SJ
     SJ -->|next stage| SDP
     SJ -->|all stages done| R[reduce_outputs] --> SU{sufficiency_check}
+    SJ -->|admin only, answer in hand| AD[admin_direct] --> E
     SU -->|replan, or ask the RM| O
     SU -->|sufficient or partial| F[final_agent] --> E
 ```
@@ -555,13 +559,14 @@ Print the diagram from the compiled graph with `render_graph_mermaid()` in `app/
 |---|---|
 | `orchestrator` | Phase-adaptive LLM decision: intent, entities, execution plan |
 | `direct_reply`, `safe_decline` | End the turn with the text the orchestrator wrote (greeting, polite decline) |
-| `ask_human` | Ends the turn with the question as the reply; the pending question is saved for the next turn |
+| `ask_human` | Puts the question to the RM as a form card and waits inside the turn; back to the orchestrator with the answer, or ends the turn with the question as the reply when nobody answers |
 | `stage_dispatch` / `stage_join` | Run the plan stage by stage; steps in one stage run concurrently (LangGraph `Send`). Bookkeeping only, so they have no span in the trace. |
 | `portfolio_agent`, `client_interaction_agent` | ReAct agents: reason, call tools in parallel, observe, repeat (bounded) |
 | `admin_agent` | Asks the CLM assistant on Unique |
 | `reduce_outputs` | Renders tool output as evidence text, consolidates oversized outputs and numbers the sources |
 | `sufficiency_check` | One LLM judge: coverage, grounding, re-fetch instructions or a question for the RM |
 | `final_agent` | Writes the structured markdown answer; only the sources it cites are returned |
+| `admin_direct` | Delivers the administrative agent's own answer as the turn's answer, with its sources numbered the usual way. No LLM call. Taken only when `ADMIN_DIRECT_ANSWER` is on, the plan was that agent alone, and its call returned an answer (`app/graph/direct_answer.py`); anything else keeps the route above |
 
 ### Request flow
 
@@ -585,12 +590,48 @@ One decision schema, a different prompt per phase (`app/prompts/orchestrator/`);
 | Phase | When | Prompt |
 |---|---|---|
 | `routing` | Fresh RM message | `routing.py` |
-| `clarification_followup` | The RM is answering a question asked on the previous turn | `clarification_followup.py` |
+| `clarification_followup` | The RM is answering a question — on the card raised earlier in this turn, or in their next message when the turn had ended on it | `clarification_followup.py` |
 | `replan` | Sufficiency asked for a re-fetch | `replan.py` |
 | `human_in_the_loop` | Sufficiency needs input only the RM has | `human_in_the_loop.py` |
 
 Each orchestrator visit runs exactly one phase. Its LLM call is traced as `llm.orchestrator.decision` in every phase;
 the phase is the `app.decision.phase` attribute of the `node.orchestrator` span.
+
+### Asking the RM mid-turn
+
+When the turn needs something only the RM can give, it asks them there and then: a form card appears in the chat
+(Unique's Elicitation API), the turn waits, and it carries on with the answer. The question still becomes the reply
+and the turn still ends when nobody answers — that is the fallback, not the normal path.
+
+Three places ask, all through the one entry point `ask(HitlRequest)` in `app/services/hitl.py`:
+
+| Where | What it asks about |
+|---|---|
+| `ask_human` node | Anything the orchestrator or the sufficiency check marked `needs_clarification` |
+| `app/graph/nodes/orchestrator_node.py` | A client email address that is missing, or collides with a stored one |
+| `app/services/access_review.py` | Accounts a data source returned but refused, or refused outright |
+
+How it behaves:
+
+- **Two waits.** A question answered by picking an option waits `HITL_OPTIONS_TIMEOUT_SECONDS` (2 min); one with a
+  free-text box waits `HITL_TEXT_TIMEOUT_SECONDS` (3 min). Both in `app/constants.py`.
+- **A default when there is one.** `clarification.default_option` is used if nobody answers, and the chat says so.
+  Without a safe default the turn carries on with the portfolios it already has and the answer states what it could
+  not cover; with nothing at all to go on, the question becomes the reply.
+- **Bounded.** At most `HITL_MAX_ROUNDS_PER_TURN` questions and `HITL_MAX_TOTAL_WAIT_SECONDS` of waiting per turn,
+  kept well under `RUN_STALE_AFTER_SECONDS` so a waiting turn is never mistaken for a dead one.
+- **Waiting is not work.** `excuse_wait()` in `app/utils/timeouts.py` pushes the turn's and the node's deadlines out
+  by exactly the time spent waiting, so a pause never causes a timeout. The traces keep this honest: `app.hitl.wait_ms`
+  on the node span, `app.hitl.count` and `app.turn.compute_ms` (wall clock minus every wait) on the `query` span.
+  Read `app.turn.compute_ms`, not `latency_ms`, when you want the turn's own time.
+- **Stop still works.** The wait polls the Stop flag between reads, so the RM does not have to wait out the timer.
+- **Every answer is kept**, in `state["hitl_records"]`, and rendered into the orchestrator, agent, sufficiency and
+  final-answer prompts, so nothing asks twice and the answer can say what was assumed.
+
+The card only renders while the assistant message has a step running (Unique ticket UN-19815), which is why `ask()`
+opens one first. With no chat to ask in — `/agent/chat` and `/agent/stream` — it is skipped and the old
+question-as-the-reply behaviour applies. Set `HITL_ENABLED = False` in `app/constants.py` to go back to that
+everywhere.
 
 ### LLM-written text, no canned rules
 
@@ -652,30 +693,50 @@ size helpers in `app/graph/step_text.py`, and the closing text in the `describe_
 A node whose step text depends on the state passes `label=` to `traced_node` (only the stage announcement does).
 Token figures are estimates from `estimate_tokens`, the same sizer map-reduce uses.
 
-### Progress bar (off by default)
+### Progress bar
 
-Alongside the steps, a turn can drive the percentage bar on the assistant message via Unique's
-`MessageExecution` API (`app/services/unique_progress.py`). **Disabled unless switched on**, because the API
-accepts only `type=DEEP_RESEARCH` and how the UI renders that has to be seen in the environment first.
+Alongside the steps, a turn drives the percentage bar on the assistant message via Unique's `MessageExecution`
+API (`app/services/unique_progress.py`), controlled by `UNIQUE_PROGRESS_ENABLED`. Both the config field and a
+plain environment variable of that name are honoured, so a container needs no code change. The API accepts only
+`type=DEEP_RESEARCH`, so switching the bar on tells Unique this message is a deep-research execution; how the UI
+renders that is the frontend's call and is not documented.
 
-To enable, either add `UNIQUE_PROGRESS_ENABLED: bool = False` to `app/config.py` and set it in `.env`, or set
-an environment variable of that name — both are honoured, so a container needs no code change.
+**What the RM sees, and why closing the bar matters.** The chat shows the steps live and reads the execution
+record when a message is loaded, so the bar typically appears on a page reload rather than during the turn, and
+what it shows is whatever was last written to that record. A bar left part-way stays part-way for good. Every
+path that ends a turn therefore closes it: the answered turn, the salvaged answer, the stopped/timed-out/failed
+replies, a backstop in the webhook's `finally` for a background task cancelled outright, and
+`ProgressReporter.adopted` for a turn another process finishes after a crash (`app/services/recovery.py`).
 
 How the percentage is derived, since a turn has no fixed length:
 
 - Each node carries a **relative weight** (`app/graph/progress.py`): orchestrator 1, each agent 5, reduce 2,
   sufficiency 1, final 3. Only the ratios matter; nodes that just do bookkeeping weigh 0.
-- The turn starts with a total of 1 (the orchestrator alone). When the orchestrator returns its decision the
-  plan is known, so the total becomes `1 + agents + 2 + 1 + 3`. A greeting or a decline never extends it and
-  completes at once.
-- A **re-plan adds a round to the total mid-turn**. The percentage is a high-water mark and is capped at 99
-  until the turn ends, so the bar holds steady during the extra round instead of jumping backwards — the
-  title changes to "Working out what is still missing" to show it is still working.
-- The bar is updated **when a node starts**, which carries both the work already finished and the title of
-  what is running now; a call is skipped when neither changed, so a turn adds roughly six requests.
+- The turn starts on a **provisional total** of 12 — the smallest turn that actually looks something up
+  (`1 + 5 + 2 + 1 + 3`). It is deliberately not "the orchestrator alone": that would be exact and useless, since
+  `done` would equal `total` the moment the orchestrator finished and the bar would read 99% — and stay there,
+  because the percentage is a high-water mark. A turn that stops to ask the RM a question used to do exactly
+  that, and sat at 99% for the whole of the real work that followed.
+- **Every orchestrator pass re-sizes the turn** under one rule: the total becomes what the turn has already
+  spent plus `turn_total(plan)` — this decision, the round it plans, and the answer. The same rule covers the
+  first decision, a re-plan and the pass that follows an answer from the RM, so the total is exact at each point
+  rather than an estimate that drifts. A terminal turn (greeting, decline, a question back) has no plan and
+  leaves the provisional total alone.
+- The total only ever grows and the percentage is a **high-water mark capped at 99** until the turn ends, so a
+  round added mid-turn holds the bar steady instead of dropping it — the title changes ("Working out what is
+  still missing", "Waiting for your answer") to show it is still alive. A loop-back therefore means the earlier
+  readings were overstatements; that is inherent, since nothing knows a second round is coming until the check
+  asks for one.
+- The bar is updated **when a node starts and again when it finishes**. The start carries the title of what is
+  running; the finish carries the new percentage, because that is the moment it changes and the node that
+  follows is often one that does not report — a stage boundary, or a sibling agent in the same stage that is
+  still running. A call is skipped when neither the percentage nor the title moved.
+- `secondsRemaining` is extrapolated from work done, so the **time spent waiting on the RM is subtracted**
+  (`HitlBudget.waited_seconds`); otherwise every estimate after a question is inflated by however long they took.
 
-A typical two-agent turn reads 5% → 64% → 76% → 82% → 100%. Agents in the same stage run in parallel, so both
-report at the same percentage and the bar only advances once they finish.
+A two-agent turn reads 0 → 5 → 35 → 64 → 76 → 82 → 99 → 100, the 35 being the first of the two agents finishing
+while the other still runs. A turn that opens with a clarification waits at 8% while the card is up, then climbs
+from there once the RM answers.
 
 ### Request context: now, and who is in scope
 
@@ -686,6 +747,32 @@ That block reaches the orchestrator (all four phases), both ReAct agents, the su
 so a relative period ("last 30 days", "this quarter", "YTD") is resolved against a real date instead of guessed. The
 portfolio / account ids in scope travel with it: `known_entities` for the orchestrator, sufficiency check and final
 agent, the `<scope>` block for the ReAct agents.
+
+Portfolio ids are extracted by the orchestrator (`PORTFOLIO_ID_EXTRACTION_RULES`, `app/prompts/common.py`) in three
+ordered steps, stopping at the first that yields any: the RM's latest message, then the newest earlier RM message
+that names ids, then — only when neither does and the RM points back at what was shown them ("those", "the second
+one") — **the newest Assistant answer in the history that names ids**. That third step reads one answer only and
+never merges it with another turn's set, so a reference to "those accounts" resolves instead of forcing a
+clarification. A latest message that moves to a different client or account carries nothing over, at every step.
+
+### Telling the RM what was searched when nothing was found
+
+A tool call that succeeds but returns nothing is an answer, not a failure (`ToolCallRecord.no_data`), and the two
+are kept apart the whole way down:
+
+- The ReAct agents must state the scope behind every result, and put an empty one on the `Not found:` line with its
+  ids and its exact period as dates — a bare "no data" is rejected by the prompt (`app/prompts/react.py`).
+- `format_empty_lookups` (`app/agents/formatting.py`) renders those calls with their arguments verbatim, so the
+  dates actually sent survive into the prompts. It sits beside `format_retrieval_issues`, never inside it.
+- The sufficiency check reads it as `<lookups_with_no_data>`: never a reason to replan (the one exception is a
+  lookup that searched the wrong ids or period, which is a misread request), and the scope goes into the data gap.
+- The final agent reads the same block and must name what was searched — which ids, which period as real dates —
+  *before* saying nothing was found, and must never word it as a failure or a retry. Where a line carries no date
+  argument, it says the search was not bounded by a date rather than inventing one.
+
+Alongside it, the final agent must attribute every figure to a named portfolio or account id, copied exactly: in
+the section heading, the first column of a table, or the sentence itself, so the RM never has to work out which
+account a number came from.
 
 ### Project layout
 
@@ -739,6 +826,14 @@ servers and the user's login to them, and our external module only consumes what
   other parameters have server defaults and are passed only when needed). When the server rejects a call
   (wrong value or type, missing parameter, `isError` result) it is logged as a warning and the agent gets the
   server's message plus the tool's expected arguments, so it can correct the call.
+- **Correlation id:** the one argument the app fills itself. A tool whose input schema declares a correlation id
+  is always called with **this turn's** id, whatever the model wrote for it, so one flow stays traceable from the
+  webhook through to the MCP server. The spellings that count as one are listed in `MCP_CORRELATION_ID_ARGUMENTS`
+  (`app/constants.py`) and matched ignoring case and separators, so `correlationId`, `correlation_id` and
+  `Correlation-ID` are the same argument; add a spelling there when a server uses another one. The argument stays
+  in the schema the model sees, so a server that marks it required never gets a call without it; when no
+  correlation id is bound for the run (outside a turn) the call goes out as the model wrote it. It is kept out of
+  the call's citation, where it would read as noise to the RM.
 - **Descriptions and instructions:** the server's own `systemPrompt` and its tools' `systemPrompt` /
   `toolFormatInformation` form a `<tool_guidance>` block appended to the agent's system prompt.
 - **Calls and results:** `unique_sdk.MCP.call_tool_async` as the turn's user, in the turn's chat and assistant

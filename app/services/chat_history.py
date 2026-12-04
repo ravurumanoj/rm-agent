@@ -33,7 +33,16 @@ from app.agents.base import get_shared_llm
 from app.components.llm_call_context import llm_call
 from app.components.messages import extract_text
 from app.config import settings
-from app.observability import SpanKind, SpanName, get_correlation_id, record_failure, record_output, set_attributes, start_span
+from app.observability import (
+    SpanKind,
+    SpanName,
+    get_correlation_id,
+    no_llm_spans,
+    record_failure,
+    record_output,
+    set_attributes,
+    start_span,
+)
 from app.prompts.history import HISTORY_SUMMARY_SYSTEM_TEMPLATE, HISTORY_SUMMARY_USER_TEMPLATE
 from app.services.history_store import StoredSummary, get_summary, save_summary, store_enabled
 from app.services.unique_chat import UniqueChatContext
@@ -148,11 +157,12 @@ def summary_target(total_turns: int, every: int) -> int:
 
 
 async def summarize_turns(previous_summary: str, turns: list[Turn]) -> str | None:
-    """Fold `turns` into `previous_summary` with one LLM call. "" means there is nothing worth keeping; None means
-    the call failed (error, timeout or an empty reply), so the stored summary must stay as it is."""
+    """Fold `turns` into `previous_summary` with one LLM call, which is not traced. "" means there is nothing worth
+    keeping; None means the call failed (error, timeout or an empty reply), so the stored summary stays as it is."""
     transcript = "\n".join(_render(turns))
     try:
-        with llm_call("history_summary"):
+        # no_llm_spans: the summariser is the app's own housekeeping, so it is not traced (see rollup_summary).
+        with llm_call("history_summary"), no_llm_spans():
             reply = await asyncio.wait_for(
                 get_shared_llm().ainvoke(
                     [
@@ -210,9 +220,14 @@ async def _load_stored(ctx: UniqueChatContext, span: Any) -> StoredSummary | Non
         logger.info("[HISTORY] summary_store_disabled chat_id=%s; no stored summary is used", ctx.chat_id)
         return None
     try:
-        return await asyncio.wait_for(
+        stored = await asyncio.wait_for(
             get_summary(ctx.chat_id, ctx.assistant_id), settings.HISTORY_FETCH_TIMEOUT_SECONDS
         )
+        logger.debug(
+            "[HISTORY] summary_read chat_id=%s assistant_id=%s covers_turns=%s chars=%s",
+            ctx.chat_id, ctx.assistant_id, stored.summarized_turns, len(stored.summary),
+        )
+        return stored
     except Exception as exc:
         reason, timed_out = _failure_reason(exc)
         logger.warning(
@@ -236,6 +251,10 @@ async def _store(ctx: UniqueChatContext, summary: str, covered: int) -> None:
                 summary=summary, summarized_turns=covered,
             ),
             settings.HISTORY_FETCH_TIMEOUT_SECONDS,
+        )
+        logger.debug(
+            "[HISTORY] summary_stored chat_id=%s assistant_id=%s covers_turns=%s chars=%s",
+            ctx.chat_id, ctx.assistant_id, covered, len(summary),
         )
     except Exception as exc:
         reason, timed_out = _failure_reason(exc)
@@ -314,8 +333,9 @@ async def rollup_summary(ctx: UniqueChatContext, history: HistoryContext) -> Non
     turn is never in the slice being folded and its text is not needed here: with every 3, the end of turn 7 folds
     turns 4-6.
 
-    Call it off the RM's critical path, once the reply is written. Never raises: a failed rollup leaves the stored
-    summary where it was, and the next turn folds the turns it missed.
+    Call it off the RM's critical path, once the reply is written, and outside the turn's trace: it is the app's
+    own housekeeping, so it shows up in no trace and its tokens count against no turn. Never raises: a failed
+    rollup leaves the stored summary where it was, and the next turn folds the turns it missed.
     """
     if not history.store_available:  # Postgres off or unreadable: there is nowhere to put the result
         return

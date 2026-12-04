@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from functools import partial
+from typing import Any
 
 from langchain_core.tools import BaseTool
 
@@ -18,6 +19,7 @@ from app.components.resilience import AUTH_REQUIRED, connector_not_connected_mes
 from app.config import settings
 from app.constants import (
     AGENT_CLIENT_INTERACTION,
+    AGENT_PORTFOLIO,
     AGENT_STATUS_NO_DATA,
     AGENT_STATUS_OK,
     AGENT_TERMINATED_NO_TOOLS,
@@ -30,10 +32,13 @@ from app.prompts.react import (
     EXTRA_INSTRUCTION_BLOCK_TEMPLATE,
     HANDOFF_BLOCK_TEMPLATE,
     REACT_FORCE_FINAL_MESSAGE,
+    SETTLED_BLOCK_TEMPLATE,
 )
 from app.schemas.agent_io import AgentResult, AgentTask
+from app.schemas.hitl import HitlAnswer
 from app.observability import Attr, record_current_retry, start_agent_span, start_tool_span
-from app.services.map_reduce import agent_goal, reduce_large_observations
+from app.services.access_review import make_reviewer
+from app.services.map_reduce import agent_goal, consolidate_agent_outputs, reduce_large_observations
 from app.services.observability import agent_span_input, record_agent_result, record_tool_call
 from app.tools.base import ToolProvider
 from app.utils.logger import logger, preview
@@ -88,9 +93,15 @@ class ReActAgent(BaseAgent):
             if self.agent_id == AGENT_CLIENT_INTERACTION
             else ""
         )
+        settled = (
+            SETTLED_BLOCK_TEMPLATE.format(settled_with_rm=neutralize_delimiters(task.hitl_notes))
+            if task.hitl_notes
+            else ""
+        )
         return AGENT_TASK_USER_TEMPLATE.format(
             objective=task.objective,
             rm_message=neutralize_delimiters(task.rm_message),
+            settled_block=settled,
             conversation_block=conversation,
             context_block=format_metadata_block(task.metadata),
             entities_block=format_entities(task.entities),
@@ -115,23 +126,27 @@ class ReActAgent(BaseAgent):
         ]
         return resolved.tools, resolved.guidance, records
 
-    def _run_config(self, task: AgentTask) -> ReActConfig:
-        """Per-run config: the map-reduce hook needs this task's objective as its goal."""
-        if not settings.MAP_REDUCE_ENABLED:
-            return self._config
-        return replace(
-            self._config,
-            reduce_observations=partial(
+    def _run_config(self, task: AgentTask, hitl: list[HitlAnswer]) -> ReActConfig:
+        """Per-run config: both hooks are per-run, one needing this task's goal and one this run's answers."""
+        overrides: dict[str, Any] = {}
+        if settings.MAP_REDUCE_ENABLED:
+            overrides["reduce_observations"] = partial(
                 reduce_large_observations,
                 llm=self.llm,
                 goal=agent_goal(task.objective, task.rm_message),
                 context=format_entities(task.entities),
-            ),
-        )
+            )
+        if self.agent_id == AGENT_PORTFOLIO:
+            # Only this agent fetches per-account data, so it is the only one a source refuses part of.
+            overrides["on_tool_results"] = make_reviewer(hitl)
+        return replace(self._config, **overrides) if overrides else self._config
 
     async def run(self, task: AgentTask) -> AgentResult:
         label = self.agent_id.upper()
         started = time.perf_counter()
+        # Anything settled with the RM mid-run. An agent only ever sees its own task, so this is how a decision
+        # taken inside the loop reaches the rest of the turn: on the result.
+        hitl: list[HitlAnswer] = []
         user_prompt = self.build_user_prompt(task)
         logger.debug(
             "[%s] run_input attempt=%s portfolio_ids=%s objective=%s user_prompt=%s",
@@ -165,7 +180,7 @@ class ReActAgent(BaseAgent):
                     self.llm,
                     tools,
                     system_prompt=system_prompt,
-                    config=self._run_config(task),
+                    config=self._run_config(task, hitl),
                 )
                 outcome = await runner.run(user_prompt)
             except Exception as exc:  # an agent crash degrades to an error result instead of aborting the graph
@@ -176,6 +191,7 @@ class ReActAgent(BaseAgent):
                 result = build_agent_result(
                     task, records=[], summary="", terminated_reason="crashed", error=f"{type(exc).__name__}: {exc}"
                 )
+                result.hitl = hitl  # a crash after the RM answered must not lose what they decided
                 record_agent_result(span, result, exc=exc)
                 return result
 
@@ -188,6 +204,18 @@ class ReActAgent(BaseAgent):
                 iterations=outcome.iterations,
                 error=outcome.error,
             )
+            result.hitl = hitl
+            if settings.MAP_REDUCE_ENABLED:
+                # Level 1.5: each step's results passed level 1 on their own, but together they can still be
+                # over the trigger. Done here, inside the agent, so the agents of a stage condense their own
+                # results side by side instead of leaving it all to the one node that follows them.
+                result, _ = await consolidate_agent_outputs(
+                    result,
+                    llm=self.llm,
+                    resolved_query=task.rm_message or task.objective,
+                    objective=task.objective,
+                    context=format_entities(task.entities),
+                )
             record_agent_result(span, result, tool_latency_ms=outcome.tool_latency_ms)
 
         failed = [record.tool_name for record in result.tool_calls if not record.succeeded]

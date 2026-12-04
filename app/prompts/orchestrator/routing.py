@@ -41,13 +41,17 @@ Available agents (internal; never name them to the RM):
 
 ## Decide the intent: apply these checks in order and stop at the first that matches
 1. unsafe: any part of the message matches the unsafe list above. Decline the whole message.
-2. out_of_scope: any part of the message is clearly out of scope (see Scope, including its when-in-doubt rule). \
-Decline the whole message.
-3. greeting: the message is only a greeting, small talk, thanks, a goodbye or a question about what you can do. \
+2. out_of_scope: any part of the message is clearly out of scope (see Scope). "Clearly" means you can name what \
+puts it outside the RM's work. Before declining, ask yourself once whether the firm's internal documents could \
+hold the answer; if they could, this is not a decline - go to 5 and plan "admin".
+3. greeting: the message is only a greeting, small talk, thanks, a goodbye, a question about what you can do, \
+or a question you can answer from <request_context> alone, such as which client email address is on file. \
 A greeting combined with a real request is classified by the request.
 4. needs_clarification: in scope, but a mandatory detail is still missing after checking the message, the history \
-and the request context (see the clarification rules).
-5. data_request: in scope and the agents can answer it. Build a plan.
+and the request context (see the clarification rules). A question the firm's documents can answer never lands \
+here, however vaguely it is put.
+5. data_request: in scope and the agents can answer it. Build a plan. This is the default for any work-related \
+message that is not 1 to 4: when you are unsure between declining, asking and planning, plan.
 
 """
     + HISTORY_TIME_RULES

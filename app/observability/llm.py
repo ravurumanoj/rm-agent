@@ -11,7 +11,8 @@ real and estimated costs can be told apart. The span also carries llm.system, th
 (llm.tools, which Arize AX tool-calling evals read) and llm.finish_reason when the provider reports it.
 
 Every call's counts are also added to the open token totals (usage.py), e.g. the query's root span. Inside
-quiet_llm_spans() calls record content-free spans: model, tokens and latency, but no prompt or reply.
+quiet_llm_spans() calls record content-free spans: model, tokens and latency, but no prompt or reply; inside
+no_llm_spans() they record no span at all.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from openinference.instrumentation import (
     infer_llm_system_from_model_name,
 )
 from openinference.semconv.trace import SpanAttributes
-from opentelemetry.trace import Span
+from opentelemetry.trace import INVALID_SPAN, Span
 
 from app.observability.content import capture_content, content_value
 from app.observability.conventions import Attr, SpanKind, SpanName
@@ -46,6 +47,21 @@ _COMPLETION_KEYS = ("completion_tokens", "output_tokens", "completionTokens", "o
 _TOTAL_KEYS = ("total_tokens", "totalTokens", "total")
 
 _quiet: ContextVar[bool] = ContextVar("observability_quiet_llm_spans", default=False)
+_no_span: ContextVar[bool] = ContextVar("observability_no_llm_spans", default=False)
+
+
+@contextmanager
+def no_llm_spans() -> Generator[None]:
+    """LLM calls inside the block record no span at all, for the app's own housekeeping (e.g. summarising the chat
+    history after the reply): work no user asked for, which would otherwise show up as a trace of its own."""
+    token = _no_span.set(True)
+    try:
+        yield
+    finally:
+        try:
+            _no_span.reset(token)
+        except ValueError:  # closed from another context: nothing to restore
+            pass
 
 
 @contextmanager
@@ -135,7 +151,10 @@ def start_llm_span(
     """The LLM span for one model call, named llm.<caller> (e.g. llm.portfolio_agent.step_2). tools are the tools
     offered to the model, in the OpenAI tool format (llm.tools). Its input.value is the task (_task_text), the whole
     conversation is llm.input_messages, both as the content mode allows (content.py: never in "off" or "partial",
-    trimmed in "short"). Inside quiet_llm_spans() it records no content."""
+    trimmed in "short"). Inside quiet_llm_spans() it records no content; inside no_llm_spans() there is no span."""
+    if _no_span.get():  # nothing is recorded for this call, so nothing is built for it either
+        yield INVALID_SPAN
+        return
     quiet = _quiet.get()
     caller = caller or "call"
     llm_attributes = get_llm_attributes(
@@ -174,17 +193,19 @@ def record_llm_response(
     messages: Sequence[Any] | None = None,
     tool_calls: Sequence[Any] | None = None,
     finish_reason: str | None = None,
+    model: str = "",
 ) -> None:
     """Response text, the tool calls it asked for, why the model stopped (llm.finish_reason, e.g. "stop" or
     "length") and token counts; with no usage but the prompt messages given, counts are estimated. A reply that only
     calls tools has no text, so its output is the calls. The counts are also added to the open token totals (e.g.
-    the query's). Inside quiet_llm_spans() only the counts and the finish reason are recorded."""
+    the query's), together with `model` — the model that actually answered, which is what the totals are later
+    asked for. Inside quiet_llm_spans() only the counts and the finish reason are recorded."""
     text = message_text(output)
     calls = to_openinference_tool_calls(tool_calls or [])
     completion = text or (json.dumps(calls, default=str) if calls else "")
     estimated = usage is None and messages is not None
     counts = dict(usage) if usage else (estimate_token_usage(messages, completion) if estimated else None)
-    add_token_usage(counts, estimated=estimated)
+    add_token_usage(counts, estimated=estimated, model=model)
 
     set_attributes(span, {SpanAttributes.LLM_FINISH_REASON: finish_reason or None})
     if counts:

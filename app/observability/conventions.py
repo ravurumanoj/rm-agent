@@ -105,6 +105,13 @@ class Attr:
     # Cost inputs that are not standard OpenInference keys
     TOKENS_ESTIMATED = "app.token_count.estimated"
 
+    # Waiting on the RM. A span's own duration stays honest wall clock, so these name the part of it that was
+    # not the app working, exactly as app.agent.tool_latency_ms names the part spent waiting on tools.
+    HITL_WAIT_MS = "app.hitl.wait_ms"  # on a node span: how long that node held a form card open
+    HITL_SOURCE = "app.hitl.source"  # rm | default | none | declined
+    HITL_COUNT = "app.hitl.count"  # on the query span: cards raised this turn
+    TURN_COMPUTE_MS = "app.turn.compute_ms"  # the turn's wall clock minus every HITL wait: the work's own time
+
     # Query outcome and quality signals (on the query span; Arize AX charts and monitors filter on these)
     OUTCOME = "app.query.outcome"
     PARTIAL_ANSWER = "app.query.partial_answer"

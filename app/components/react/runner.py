@@ -76,6 +76,9 @@ class ReActRunner:
                 calls, self._tool_map, iteration=iteration, seen_signatures=seen, config=self._config
             )
             outcome.tool_latency_ms += int((time.perf_counter() - tools_started) * 1000)
+            if self._config.on_tool_results is not None:
+                # Before any condensing, so the hook still sees what the source actually returned.
+                executed = await self._config.on_tool_results(executed)
             if self._config.reduce_observations is not None:
                 # Large results are consolidated before they enter the conversation and fill the context window.
                 conversation_chars = sum(len(extract_text(message.content)) for message in messages)

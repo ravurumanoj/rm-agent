@@ -12,7 +12,8 @@ from typing import Any
 
 from app.components.react.models import SourceItem, ToolOutput
 from app.config import settings
-from app.constants import NODE_ADMIN_AGENT, SOURCE_REF_TOKEN
+from app.constants import ADMIN_ALLOWED_MODELS, NODE_ADMIN_AGENT, SOURCE_REF_TOKEN
+from app.services.llm_router import requested_model
 from app.services.unique_sdk_client import configure_unique_sdk
 from app.utils.logger import logger
 from app.utils.timeouts import node_timeout_seconds
@@ -23,6 +24,26 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def resolve_admin_model(requested: str) -> str:
+    """The model the CLM answers with: the requested one when it is in ADMIN_ALLOWED_MODELS, else the first.
+
+    Matching ignores case and returns the listed spelling, which is the name Unique expects. "" when the list
+    is empty, which leaves `language_model` off the call (how to switch this feature off: see the constant).
+    """
+    if not ADMIN_ALLOWED_MODELS:
+        return ""
+    wanted = (requested or "").strip().lower()
+    for model in ADMIN_ALLOWED_MODELS:
+        if model.strip().lower() == wanted:
+            return model
+    if wanted:
+        logger.info(
+            "[ADMIN] model_not_approved requested=%s approved=%s; answering with %s instead",
+            requested, list(ADMIN_ALLOWED_MODELS), ADMIN_ALLOWED_MODELS[0],
+        )
+    return ADMIN_ALLOWED_MODELS[0]
 
 
 class AdminSubagent:
@@ -36,10 +57,13 @@ class AdminSubagent:
         query: str,
         clm_assistant_id: str | None = None,
         clm_chat_id: str | None = None,
+        language_model: str = "",
     ) -> None:
         self.user_id = user_id
         self.company_id = company_id
         self.query = query
+        # Model for this one question; "" leaves the CLM space on its own default.
+        self.language_model = language_model
         self.clm_assistant_id = clm_assistant_id or settings.ADMIN_CLM_ASSISTANT_ID
         # No chat id: the SDK opens a new CLM chat for this query, so no earlier question shapes the answer.
         self.clm_chat_id = clm_chat_id or (settings.ADMIN_CLM_CHAT_ID if settings.ADMIN_CLM_REUSE_CHAT else None)
@@ -62,11 +86,14 @@ class AdminSubagent:
         """Send the query to the CLM assistant and wait until its answer is complete."""
         from unique_sdk.utils.chat_in_space import send_message_and_wait_for_completion
 
+        # Older SDK releases have neither parameter, so each is sent only when this release accepts it.
+        accepted = inspect.signature(send_message_and_wait_for_completion).parameters
         optional: dict[str, Any] = {}
         stop_condition = settings.ADMIN_CLM_STOP_CONDITION.strip()
-        # Older SDK releases have no stop_condition and always wait on stoppedStreamingAt.
-        if stop_condition and "stop_condition" in inspect.signature(send_message_and_wait_for_completion).parameters:
+        if stop_condition and "stop_condition" in accepted:
             optional["stop_condition"] = stop_condition
+        if self.language_model and "language_model" in accepted:
+            optional["language_model"] = self.language_model
         response = await send_message_and_wait_for_completion(
             user_id=self.user_id,
             company_id=self.company_id,
@@ -78,8 +105,10 @@ class AdminSubagent:
             **optional,
         )
         logger.info(
-            "[ADMIN] clm_answered chat_id=%s stop_condition=%s chars=%s references=%s inline_markers=%s",
-            _get(response, "chatId") or self.clm_chat_id or "-", optional.get("stop_condition", "stoppedStreamingAt"),
+            "[ADMIN] clm_answered chat_id=%s model=%s stop_condition=%s chars=%s references=%s inline_markers=%s",
+            _get(response, "chatId") or self.clm_chat_id or "-",
+            optional.get("language_model") or "(space default)",
+            optional.get("stop_condition", "stoppedStreamingAt"),
             len(str(_get(response, "text") or "")), len(_get(response, "references") or []),
             len(_SUP_MARKER.findall(str(_get(response, "text") or ""))),
         )
@@ -145,6 +174,8 @@ class UniqueAdminAgentClient:
             user_id=metadata.get("user_id") or settings.UNIQUE_USER_ID,
             company_id=metadata.get("company_id") or settings.UNIQUE_COMPANY_ID,
             query=query,
+            # The RM's own choice for this turn when it is approved for the admin agent, else the default.
+            language_model=resolve_admin_model(requested_model()),
         )
         response = await subagent.send_query()
         text = str(_get(response, "text") or "").strip()

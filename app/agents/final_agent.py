@@ -9,7 +9,9 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from app.agents.base import BaseAgent
 from app.agents.formatting import (
+    format_empty_lookups,
     format_entities,
+    format_hitl_records,
     format_metadata_block,
     format_retrieval_issues,
     format_sufficiency_report,
@@ -101,7 +103,9 @@ class FinalAgent(BaseAgent):
                 "evidence": "\n\n".join((state.get("evidence") or {}).values()) or "(no agent output)",
                 "source_markers": ReferenceManager.from_citations(references).build_reference_context() or "(none)",
                 "retrieval_issues": format_retrieval_issues(state.get("agent_results") or {}),
+                "empty_lookups": format_empty_lookups(state.get("agent_results") or {}),
                 "sufficiency_report": format_sufficiency_report(state.get("sufficiency")),
+                "settled_with_rm": format_hitl_records(state.get("hitl_records") or []) or "(nothing asked)",
             }
         )
         logger.debug("[FINAL] user_prompt=%s", preview(user_prompt))

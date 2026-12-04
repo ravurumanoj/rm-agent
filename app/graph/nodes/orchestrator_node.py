@@ -18,13 +18,16 @@ from app.graph.nodes.common import NodeFn, traced_node
 from app.graph.state import GraphState
 from app.graph.step_text import areas_phrase
 from app.observability import get_correlation_id
-from app.schemas.orchestrator import ExtractedEntities, OrchestratorDecision
+from app.schemas.hitl import HitlAnswer
+from app.schemas.orchestrator import ClarificationForm, ExtractedEntities, OrchestratorDecision
 from app.services.contacts import (
     account_ids_in_scope,
     apply_mappings,
-    conflict_question,
+    missing_contact_form,
     missing_contact_question,
     resolve,
+    settle_conflicts,
+    settled_conflict_answer,
 )
 from app.utils.humanize import plural
 from app.services.observability import record_routing_decision
@@ -52,35 +55,57 @@ def describe_routing(update: dict[str, Any]) -> str:
 
 async def _apply_contacts(
     state: GraphState, decision: OrchestratorDecision
-) -> tuple[OrchestratorDecision, dict[str, list[str]]]:
+) -> tuple[OrchestratorDecision, dict[str, list[str]], list[HitlAnswer]]:
     """Store the mappings the RM gave and resolve the addresses this turn may search.
 
-    Returns the decision to go on with and the resolved contacts. When an address the RM gave collides with one
-    already stored, the decision is turned into a clarification that names both, so nothing is changed and no
-    mailbox is searched until the RM says which is right. Everything else is applied and the mapping re-read, so
-    the turn uses the addresses as they are after the update.
+    Returns the decision to go on with, the resolved contacts, and anything settled with the RM on the way (so
+    the state records it and the answer can say what was used).
+
+    A collision with a stored address is put to the RM here and carried out here, in this same pass. It is not
+    turned into a clarification for a later pass to resolve: the RM's answer names no address, and an address
+    may only ever be taken from the message that gave it, so a later pass would have nothing it could act on.
+    Everything else is applied, then the mapping is re-read, so the turn runs on the addresses as they now are.
     """
     metadata = state.get("metadata") or {}
     user_id = str(metadata.get("user_id") or "")
     entities = decision.entities
+    message_id = str((state.get("chat_context") or {}).get("user_message_id") or "")
+    settled: list[HitlAnswer] = []
 
     update = await apply_mappings(
         user_id,
         entities.contact_mappings,
         message=state.get("user_message", ""),
         chat_id=str(state.get("session_id") or ""),
-        message_id=str((state.get("chat_context") or {}).get("user_message_id") or ""),
+        message_id=message_id,
         correlation_id=get_correlation_id(),
     )
 
     if update.has_conflicts:
-        logger.info(
-            "[ORCH] contact_conflict accounts=%s; asking the RM before any mailbox is searched",
-            [conflict.account_id for conflict in update.conflicts],
-        )
-        contacts = await resolve(user_id, account_ids_in_scope(entities))
-        return _ask(decision, entities, conflict_question(update.conflicts)), contacts
+        accounts = [conflict.account_id for conflict in update.conflicts]
+        # A replan or a second pass re-reads the same message, so the same collision comes back; the RM decided
+        # it once and that decision stands for the turn.
+        earlier = settled_conflict_answer(state.get("hitl_records"))
+        if earlier is not None:
+            logger.info(
+                "[ORCH] contact_conflict_already_settled accounts=%s choice=%s; not asking again",
+                accounts, earlier.choice,
+            )
+        else:
+            logger.info("[ORCH] contact_conflict accounts=%s; asking the RM before any mailbox is searched", accounts)
+            settlement = await settle_conflicts(
+                user_id,
+                update.conflicts,
+                chat_id=str(state.get("session_id") or ""),
+                message_id=message_id,
+                correlation_id=get_correlation_id(),
+            )
+            settled.append(settlement.answer)
+            if settlement.applied:
+                logger.info("[ORCH] contacts_updated changes=%s", settlement.applied)
 
+    # Read after the collision is settled, so the turn searches the address the RM confirmed and not the one it
+    # would have used had they never been asked.
     contacts = await resolve(user_id, account_ids_in_scope(decision.entities))
     if update.applied:
         logger.info("[ORCH] contacts_updated changes=%s", update.applied)
@@ -88,9 +113,9 @@ async def _apply_contacts(
     missing = _missing_contacts(decision, contacts)
     if missing:
         logger.info("[ORCH] contact_missing accounts=%s; asking the RM before the agents run", missing)
-        return _ask(decision, entities, missing_contact_question(missing)), contacts
+        return _ask(decision, entities, missing_contact_question(missing), missing_contact_form()), contacts, settled
 
-    return decision, contacts
+    return decision, contacts, settled
 
 
 def _missing_contacts(decision: OrchestratorDecision, contacts: dict[str, list[str]]) -> list[str]:
@@ -109,17 +134,37 @@ def _missing_contacts(decision: OrchestratorDecision, contacts: dict[str, list[s
     return [account for account in account_ids_in_scope(decision.entities) if not contacts.get(account)]
 
 
-def _ask(decision: OrchestratorDecision, entities: ExtractedEntities, question: str) -> OrchestratorDecision:
-    """Turn the decision into a question for the RM.
+async def _contacts_in_scope(state: GraphState) -> dict[str, list[str]]:
+    """Addresses on file for the accounts already known, for the prompt that is about to run.
+
+    Known means: extracted on an earlier pass of this turn, or carried on the question the RM is answering.
+    The opening message of a conversation has no account in scope yet, so there is nothing to look up.
+    """
+    pending = state.get("pending_clarification")
+    entities = state.get("entities") or (pending.entities if pending else ExtractedEntities())
+    accounts = account_ids_in_scope(entities)
+    if not accounts:
+        return state.get("client_contacts") or {}
+    return await resolve(str((state.get("metadata") or {}).get("user_id") or ""), accounts)
+
+
+def _ask(
+    decision: OrchestratorDecision,
+    entities: ExtractedEntities,
+    question: str,
+    form: ClarificationForm,
+) -> OrchestratorDecision:
+    """Turn the decision into a question for the RM, with the choices that answer it.
 
     Rebuilt rather than mutated: once validated, a decision means one thing, and this is a different one — ask,
-    do not dispatch. The mappings are dropped with it, so the next turn reads them from the RM's answer rather
-    than replaying the collision that caused the question.
+    do not dispatch. The mappings are dropped with it: they have already been applied by the time this is
+    reached, and carrying them would apply them a second time on the pass that handles the answer.
     """
     return decision.model_copy(
         update={
             "intent": INTENT_NEEDS_CLARIFICATION,
             "clarification_question": question,
+            "clarification": form,
             "plan": None,
             "direct_reply": None,
             "entities": entities.model_copy(update={"contact_mappings": []}),
@@ -130,11 +175,15 @@ def _ask(decision: OrchestratorDecision, entities: ExtractedEntities, question: 
 def make_orchestrator_node(agent: OrchestratorAgent) -> NodeFn:
     @traced_node(NODE_ORCHESTRATOR, describe=describe_routing)
     async def orchestrator_node(state: GraphState) -> dict[str, Any]:
+        # Read the addresses on file for the accounts already in scope before deciding, not only after: a
+        # message about an address the assistant is holding can then be recognised and answered, instead of
+        # being read as a topic no agent covers and declined.
+        state = {**state, "client_contacts": await _contacts_in_scope(state)}
         phase, decision = await agent.decide(state)
         # Store whatever account-to-email mappings the RM typed, then resolve the addresses this turn may use.
         # A collision with a stored address turns the turn into a question instead of a lookup, so no mailbox is
         # searched on a guess. Done before the decision is recorded and logged, so both show what actually ran.
-        decision, contacts = await _apply_contacts(state, decision)
+        decision, contacts, settled = await _apply_contacts(state, decision)
 
         record_routing_decision(phase, decision)
         entities = decision.entities
@@ -159,6 +208,10 @@ def make_orchestrator_node(agent: OrchestratorAgent) -> NodeFn:
             "client_contacts": contacts,
             "node_trace": [f"{NODE_ORCHESTRATOR}:{phase}:{decision.intent}"],
         }
+        if settled:
+            # Anything decided with the RM while the contacts were applied, kept in the state like every other
+            # answer: later nodes read it, and the final answer can say which address it searched and why.
+            update["hitl_records"] = settled
         if decision.intent == INTENT_DATA_REQUEST:
             update.update(plan=decision.plan, current_stage=0)
         if phase == PHASE_REPLAN:

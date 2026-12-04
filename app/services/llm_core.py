@@ -97,11 +97,14 @@ async def invoke_with_retry(
     provider_name: str,
     stats: RetryStats | None = None,
     on_retry: Callable[[int, BaseException, float], None] | None = None,
+    retry_on_timeout: bool = True,
 ) -> Any:
     """Invoke coroutine, retrying only retryable errors with exponential back-off and jitter.
 
     Non-retryable errors (auth, entitlement, bad request) fail fast; the router then tries the next model.
     stats counts the attempts; on_retry(attempt, error, delay) runs before each retry wait.
+    retry_on_timeout=False sends a call that ran out of time to the next model instead of repeating it on the
+    one that has just shown it cannot answer in time.
     """
     return await retry_async(
         coro_fn,
@@ -113,4 +116,5 @@ async def invoke_with_retry(
         label=f"LLM {provider_name}",
         stats=stats,
         on_retry=on_retry,
+        retry_on_timeout=retry_on_timeout,
     )

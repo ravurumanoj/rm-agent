@@ -21,15 +21,17 @@ import json
 import uuid
 
 from app.constants import RUN_RECOVERY_INTERVAL_SECONDS, RUN_STATUS_CANCELLED, RUN_STATUS_COMPLETED
-from app.graph.runner import close_run, resume_turn
+from app.graph.runner import close_run, discard_run, resume_turn
 from app.graph.serialization import state_from_json
 from app.observability import query_context, start_trace
 from app.services import checkpoint_store
 from app.services.checkpoint_store import ClaimedRun
 from app.services.llm_router import use_primary_model
+from app.services.hitl import HitlBudget, current_hitl_budget
 from app.services.llm_unique import use_unique_identity
 from app.services.unique_cancellation import CancellationWatcher, TurnCancelledError, current_cancellation
 from app.services.unique_chat import UniqueChatContext, current_chat_context, deliver_reply
+from app.services.unique_progress import ProgressReporter
 from app.utils.logger import logger, reset_correlation_id, set_correlation_id
 
 # Identifies this process in the `claimed_by` column, so a stuck claim can be traced back to the instance.
@@ -78,6 +80,8 @@ async def _resume_one(run: ClaimedRun) -> bool:
     cancellation_token = current_cancellation.set(CancellationWatcher(ctx))
     # Lets a resumed final answer stream live into the same message, as the original turn would have.
     chat_token = current_chat_context.set(ctx)
+    # A fresh asking budget: the dead process took its own with it, and a resumed run may need to ask again.
+    hitl_token = current_hitl_budget.set(HitlBudget())
     try:
         with use_primary_model(model), use_unique_identity(ctx.user_id, ctx.company_id), query_context(
             session_id=ctx.chat_id, user_id=ctx.user_id, user_name=ctx.user_name, user_email=ctx.email
@@ -100,9 +104,14 @@ async def _resume_one(run: ClaimedRun) -> bool:
                 ctx, text=result.reply, citations=result.citations,
                 native=getattr(result, "native_reply", None), replay=False,
             )
+            # The progress bar belongs to the process that died, so nothing in the resumed run touches it and it
+            # is still sitting at whatever percentage that process reached. Filling it here is what makes the
+            # answer look finished rather than abandoned when the RM next loads the chat.
+            await ProgressReporter.adopted(ctx).finish()
     except TurnCancelledError:
         # The RM pressed Stop while this run was orphaned; there is nothing to finish and nothing to deliver.
         logger.info("[RECOVERY] run_cancelled run_id=%s chat_id=%s; dropping it", run.run_id, ctx.chat_id)
+        await ProgressReporter.adopted(ctx).finish(failed=True)
         await close_run(run.run_id, state, RUN_STATUS_CANCELLED)
         return True
     except Exception as exc:
@@ -112,10 +121,14 @@ async def _resume_one(run: ClaimedRun) -> bool:
             "[RECOVERY] resume_failed run_id=%s attempt=%s error=%s: %s; it will be retried once the claim expires",
             run.run_id, run.attempt, type(exc).__name__, exc, exc_info=True,
         )
+        # The row is left as it is for the next attempt, so anything this attempt still had queued for it is
+        # dropped rather than written over the snapshot that attempt will start from.
+        discard_run(run.run_id)
         return False
     finally:
         current_cancellation.reset(cancellation_token)
         current_chat_context.reset(chat_token)
+        current_hitl_budget.reset(hitl_token)
         reset_correlation_id(token)
 
     await close_run(run.run_id, final_state, RUN_STATUS_COMPLETED)
@@ -129,6 +142,7 @@ async def _resume_one(run: ClaimedRun) -> bool:
 async def recover_interrupted_runs(limit: int = 5) -> int:
     """Claim and finish interrupted runs. Never raises; returns how many were completed."""
     if not checkpoint_store.store_enabled():
+        logger.debug("[RECOVERY] sweep_skipped reason=postgres_disabled")
         return 0
     try:
         claimed = await checkpoint_store.claim_interrupted_runs(INSTANCE_ID, limit=limit)
@@ -136,6 +150,8 @@ async def recover_interrupted_runs(limit: int = 5) -> int:
         logger.warning("[RECOVERY] claim_failed error=%s: %s; retrying on the next pass", type(exc).__name__, exc)
         return 0
     if not claimed:
+        # One line per pass, so an idle sweeper can be told from one that is not running at all.
+        logger.debug("[RECOVERY] sweep_pass instance=%s claimed=0; no interrupted runs", INSTANCE_ID)
         return 0
 
     logger.info("[RECOVERY] claimed runs=%s instance=%s", [run.run_id for run in claimed], INSTANCE_ID)

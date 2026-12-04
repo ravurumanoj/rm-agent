@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.components.map_reduce.chunking import estimate_tokens
-from app.components.resilience import CIRCUIT_OPEN, TIMED_OUT, ErrorKind
+from app.components.resilience import AUTH_REQUIRED, CIRCUIT_OPEN, ENTITLEMENT_DENIED, TIMED_OUT, ErrorKind
 from app.config import settings
 from app.constants import AGENT_DISPLAY_NAMES, AGENT_ORDER, SOURCE_REF_TOKEN
 from app.schemas.agent_io import AgentResult
@@ -24,6 +24,10 @@ from app.utils.logger import logger
 class ReducedEvidence:
     evidence: dict[str, str] = field(default_factory=dict)
     references: list[dict[str, Any]] = field(default_factory=list)
+    # Each agent's own findings on their own, with the same [sourceN] markers as the evidence and never cut.
+    # The evidence blocks are written for the later prompts; this is the text itself, for a path that delivers
+    # one agent's answer as the turn's answer (app/graph/direct_answer.py).
+    answers: dict[str, str] = field(default_factory=dict)
 
 
 # How a failed call is labelled in the evidence, so the sufficiency check can tell what another round could fix.
@@ -32,6 +36,8 @@ _FAILURE_LABELS = {
     TIMED_OUT: "timed out, no answer in time",
     CIRCUIT_OPEN: "temporarily unavailable, service skipped",
     ErrorKind.NON_RETRYABLE.value: "rejected",
+    AUTH_REQUIRED: "connector not connected",
+    ENTITLEMENT_DENIED: "not available to this user",
 }
 
 
@@ -75,7 +81,9 @@ def build_evidence(results: dict[str, AgentResult]) -> ReducedEvidence:
         agent: capped.evidence[agent] if len(capped.evidence.get(agent, text)) < len(text) else text
         for agent, text in full.evidence.items()
     }
-    return ReducedEvidence(evidence=evidence, references=full.references)
+    # The answers stay whole: the cap exists to fit the later prompts, and a path that delivers an answer to
+    # the RM instead of prompting with it has no such budget to keep.
+    return ReducedEvidence(evidence=evidence, references=full.references, answers=full.answers)
 
 
 def reduce_agent_results(results: dict[str, AgentResult], *, truncate: bool = True) -> ReducedEvidence:
@@ -88,6 +96,7 @@ def reduce_agent_results(results: dict[str, AgentResult], *, truncate: bool = Tr
     manager = ReferenceManager(start_index=1)
     limit = settings.AGENT_EVIDENCE_MAX_CHARS_PER_SOURCE if truncate else 0
     evidence: dict[str, str] = {}
+    answers: dict[str, str] = {}
 
     for agent in sorted(results, key=AGENT_ORDER.index):
         result = results[agent]
@@ -133,6 +142,7 @@ def reduce_agent_results(results: dict[str, AgentResult], *, truncate: bool = Tr
             tool_lines.append(f"{prefix}({record.tool_name}) {_truncate(content, limit)}")
 
         summary = _apply_markers(result.summary, token_markers).strip()
+        answers[agent] = summary  # the findings as written, before the evidence block frames or cuts them
         if summary and summary in tool_contents:  # single-call agents return the tool text as their findings
             findings = "(same as the tool evidence below)"
         else:
@@ -162,4 +172,4 @@ def reduce_agent_results(results: dict[str, AgentResult], *, truncate: bool = Tr
         }
         for ref in manager.references
     ]
-    return ReducedEvidence(evidence=evidence, references=references)
+    return ReducedEvidence(evidence=evidence, references=references, answers=answers)

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -10,14 +9,19 @@ from typing import Any, AsyncIterator, Optional
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 
 from app.config import settings
+from app.constants import LLM_BLOCKING_POOL_WORKERS
 from app.observability import normalize_token_usage, set_current_attributes
 from app.services.unique_sdk_client import configure_unique_sdk
+from app.utils.blocking import BlockingPool
 from app.utils.logger import logger
 
 try:
     import unique_sdk  # type: ignore[reportMissingImports]
 except Exception:
     unique_sdk = None
+
+# Every Unique LLM call runs here: the SDK is synchronous, so a call holds a thread for its whole duration.
+_LLM_POOL = BlockingPool("llm", LLM_BLOCKING_POOL_WORKERS, log=logger)
 
 
 # Identity of the current turn (e.g. the webhook's userId/companyId); empty means use the configured settings.
@@ -352,7 +356,10 @@ class UniqueAILLM:
         # No span of its own: the router already opened the LLM span for this call (one span per call, no
         # duplicates in Arize). Provider details are added to that span; output and tokens are recorded by it.
         try:
-            result = await asyncio.to_thread(self._invoke_sync_unique_sdk, messages, **kwargs)
+            # Its own pool, not asyncio's default executor: the SDK call blocks a thread for its whole duration,
+            # and on the shared pool a few parallel calls (map-reduce fans out by design) take every worker and
+            # hold up the database writes, the tool calls and the Stop poll behind them (app/utils/blocking.py).
+            result = await _LLM_POOL.run(self._invoke_sync_unique_sdk, messages, **kwargs)
         except RuntimeError as exc:
             if "unique-sdk" not in str(exc):
                 raise

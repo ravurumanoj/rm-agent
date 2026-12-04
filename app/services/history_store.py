@@ -6,13 +6,13 @@ Self-contained: it only needs app.db. Both calls run the blocking SQLAlchemy wor
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db import session as db_session
+from app.db.calls import db_call
 from app.db.models import ChatHistorySummary
 
 
@@ -59,7 +59,7 @@ async def get_summary(chat_id: str, assistant_id: str) -> StoredSummary:
     """The stored summary of the chat; an empty one (0 turns) when the chat has none yet. Raises on failure."""
     if not store_enabled():
         raise RuntimeError("Postgres is disabled (POSTGRES_ENABLED=false)")
-    return await asyncio.to_thread(_read, chat_id, assistant_id)
+    return await db_call("history.get_summary", _read, chat_id, assistant_id)
 
 
 async def save_summary(
@@ -75,6 +75,7 @@ async def save_summary(
     """Create or overwrite the chat's summary row. Raises on failure."""
     if not store_enabled():
         raise RuntimeError("Postgres is disabled (POSTGRES_ENABLED=false)")
-    await asyncio.to_thread(
-        _write, chat_id, assistant_id, user_id, user_name, correlation_id, summary, summarized_turns
+    await db_call(
+        "history.save_summary",
+        _write, chat_id, assistant_id, user_id, user_name, correlation_id, summary, summarized_turns,
     )

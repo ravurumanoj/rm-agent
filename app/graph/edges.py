@@ -8,11 +8,13 @@ from langgraph.types import Send
 from app.config import settings
 from app.constants import (
     AGENT_TO_NODE,
+    HITL_MAX_ROUNDS_PER_TURN,
     INTENT_DATA_REQUEST,
     INTENT_GREETING,
     INTENT_NEEDS_CLARIFICATION,
     INTENT_OUT_OF_SCOPE,
     INTENT_UNSAFE,
+    NODE_ADMIN_DIRECT,
     NODE_ASK_HUMAN,
     NODE_DIRECT_REPLY,
     NODE_FINAL_AGENT,
@@ -23,6 +25,7 @@ from app.constants import (
     VERDICT_ASK_HUMAN,
     VERDICT_REPLAN,
 )
+from app.graph.direct_answer import is_admin_direct_ready
 from app.graph.state import GraphState
 from app.graph.tasks import build_stage_tasks
 from app.utils.logger import logger
@@ -47,16 +50,33 @@ def next_after_orchestrator(state: GraphState) -> str:
 
 
 def next_after_stage_join(state: GraphState) -> str:
-    """The next stage while one remains, otherwise on to consolidating the evidence."""
+    """The next stage while one remains, otherwise on to consolidating the evidence.
+
+    The one exception is a turn planned for the administrative agent alone that came back with its answer: that
+    answer is already written and cited, so it is delivered as it stands and the rest of the tail is skipped
+    (ADMIN_DIRECT_ANSWER; the conditions are in app/graph/direct_answer.py).
+    """
     completed, total = state.get("current_stage", 0), len(state["plan"].stages)
-    return NODE_STAGE_DISPATCH if completed < total else NODE_REDUCE_OUTPUTS
+    if completed < total:
+        return NODE_STAGE_DISPATCH
+    return NODE_ADMIN_DIRECT if is_admin_direct_ready(state) else NODE_REDUCE_OUTPUTS
+
+
+def next_after_ask_human(state: GraphState) -> str:
+    """Back to the orchestrator with the RM's answer, or out when the question became the reply instead."""
+    return END if state.get("final_output") else NODE_ORCHESTRATOR
 
 
 def next_after_sufficiency(state: GraphState) -> str:
-    """Back to the orchestrator while the replan budget allows, otherwise on to the answer."""
+    """Back to the orchestrator while the budget allows, otherwise on to the answer.
+
+    Asking the RM is budgeted like a replan: each round of questions costs a trip through the orchestrator and
+    the agents, and a turn that keeps asking never gets to an answer.
+    """
     verdict = state["sufficiency"].verdict
     replan_allowed = state.get("replan_count", 0) < settings.AGENT_MAX_REPLAN_LOOPS
-    loop_back = verdict == VERDICT_ASK_HUMAN or (verdict == VERDICT_REPLAN and replan_allowed)
+    ask_allowed = state.get("hitl_rounds", 0) < HITL_MAX_ROUNDS_PER_TURN
+    loop_back = (verdict == VERDICT_ASK_HUMAN and ask_allowed) or (verdict == VERDICT_REPLAN and replan_allowed)
     return NODE_ORCHESTRATOR if loop_back else NODE_FINAL_AGENT
 
 
@@ -78,6 +98,15 @@ def route_after_orchestrator(state: GraphState) -> str:
         logger.warning("[GRAPH] route from=orchestrator unknown_intent=%s next=%s (safe default)", intent, next_node)
         return next_node
     logger.info("[GRAPH] route from=orchestrator intent=%s next=%s", intent, next_node)
+    return next_node
+
+
+def route_after_ask_human(state: GraphState) -> str:
+    next_node = next_after_ask_human(state)
+    logger.info(
+        "[GRAPH] route from=ask_human rounds=%s answered=%s next=%s",
+        state.get("hitl_rounds", 0), not state.get("final_output"), next_node,
+    )
     return next_node
 
 

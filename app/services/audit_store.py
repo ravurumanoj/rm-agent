@@ -10,11 +10,10 @@ resumed turn reaching the end twice, say — is ignored rather than overwriting 
 
 from __future__ import annotations
 
-import asyncio
-
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db import session as db_session
+from app.db.calls import db_call
 from app.db.models import QueryAudit
 
 
@@ -22,15 +21,17 @@ def store_enabled() -> bool:
     return db_session.SessionLocal is not None
 
 
-def _write(values: dict) -> None:
+def _write(values: dict) -> int:
+    """Returns the rows inserted: 0 means this turn was already recorded and the duplicate was ignored."""
     # The first record of a turn is the one that stands; a later duplicate changes nothing.
     statement = insert(QueryAudit).values(**values).on_conflict_do_nothing(index_elements=["correlation_id"])
     with db_session.session_scope() as session:
-        session.execute(statement)
+        return session.execute(statement).rowcount or 0
 
 
-async def record(values: dict) -> None:
-    """Insert one audit row. Raises on failure, so the caller decides how to report it."""
+async def record(values: dict) -> int:
+    """Insert one audit row; returns 1, or 0 when the turn already had a record. Raises on failure, so the
+    caller decides how to report it."""
     if not store_enabled():
         raise RuntimeError("Postgres is disabled (POSTGRES_ENABLED=false)")
-    await asyncio.to_thread(_write, values)
+    return await db_call("audit.record", _write, values)

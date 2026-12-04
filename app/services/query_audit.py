@@ -27,6 +27,7 @@ from app.constants import (
 )
 from app.observability import correlation_fields, query_token_usage
 from app.services import audit_store
+from app.services.observability import answering_model
 from app.utils.logger import logger
 
 
@@ -81,7 +82,10 @@ def build_record(
         "guardrail_categories": list(verdict.guardrail_categories) if verdict is not None else [],
         "sufficiency_verdict": (getattr(verdict, "verdict", "") or "")[:16],
         "grounding_issue_count": len(verdict.grounding_issues) if verdict is not None else 0,
-        "model": str(state.get("requested_model") or "")[:64],
+        # Not state["requested_model"] alone: that is empty whenever the RM did not pick a model, which is most
+        # turns, and left the column blank on exactly the question it exists to answer (answering_model falls
+        # back to the model that actually replied).
+        "model": answering_model(state)[:64],
         "total_tokens": getattr(query_token_usage(), "total", 0) or 0,
     }
 
@@ -116,6 +120,7 @@ async def write(
         logger.debug("[AUDIT] record_skipped reason=AUDIT_ENABLED=false status=%s", status)
         return
     if not audit_store.store_enabled():
+        logger.debug("[AUDIT] record_skipped reason=postgres_disabled status=%s", status)
         return
     try:
         values = build_record(
@@ -137,7 +142,14 @@ async def write(
 
     _warn_missing(values)
     try:
-        await audit_store.record(values)
+        rows = await audit_store.record(values)
+        # rows=0 is the insert-only rule working as intended: this turn already had a record (a resumed turn
+        # reaching an end twice), and the first one stands.
+        logger.debug(
+            "[AUDIT] record_written correlation_id=%s status=%s outcome=%s intent=%s agents=%s tools=%s rows=%s",
+            values["correlation_id"], status, values.get("outcome") or "-", values.get("intent") or "-",
+            values.get("agents_used") or [], values.get("tools_called") or {}, rows,
+        )
     except Exception as exc:
         logger.warning(
             "[AUDIT] record_write_failed correlation_id=%s status=%s error=%s: %s; the turn is unaffected",

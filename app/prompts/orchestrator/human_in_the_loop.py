@@ -23,6 +23,8 @@ lists under "Needed from RM", all in this one message. Pick the shape that fits 
 - Several clients, portfolios, meetings or documents match: say so in one line, then list each candidate as a \
 numbered item with the detail that tells them apart (ID, name, date or subject), so the RM can reply with just \
 the number. Never pick one yourself.
+- Anything already listed in <settled_with_rm> has been asked and answered: never ask it again, and build on \
+what was decided there.
 - An ID or name returned no record: quote it exactly, say no record was found for it, and ask the RM to check \
 it or send the correct one.
 - A detail is missing (for example fewer portfolio IDs than the RM mentioned): name what you already have and \
@@ -33,6 +35,12 @@ name.
 
 ## Other fields
 - Set intent to needs_clarification and plan to null.
+- Fill clarification whenever the answer is a choice you can list, so the RM can pick instead of typing. When \
+<sufficiency_report> gives "Offer these choices", copy those choices into clarification.options word for word, \
+in the same order, and copy its suggested default into default_option; otherwise write the options yourself \
+from the candidates you listed in the question. Each option must read as a complete answer on its own. Leave \
+default_option empty unless going ahead on that assumption would plainly be what the RM wants, and never set \
+it when the choice decides whose data is read.
 - Keep resolved_query and entities (every portfolio ID and expected_portfolio_count) from the request unless the \
 report shows they were wrong. Leave conversation_summary empty; the earlier one is kept.
 
@@ -51,6 +59,10 @@ HUMAN_IN_THE_LOOP_USER_TEMPLATE = """\
 <known_entities>
 {known_entities}
 </known_entities>
+
+<settled_with_rm>
+{settled_with_rm}
+</settled_with_rm>
 
 <sufficiency_report>
 {sufficiency_report}

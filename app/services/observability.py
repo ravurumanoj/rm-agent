@@ -28,6 +28,7 @@ from app.observability import (
     Attr,
     ObservabilityConfig,
     get_audit_logger,
+    query_token_usage,
     record_failure,
     record_output,
     record_tool_result,
@@ -170,6 +171,26 @@ def record_agent_result(
         return
     reason = exc or result.error or "; ".join(output["failed_tools"]) or "no result"
     record_failure(span, reason, where=f"agent {result.agent} failed (status {result.status})", kind="agent_error")
+
+
+# --- which model answered ----------------------------------------------------------------------------------
+
+
+def answering_model(final_state: dict[str, Any] | None = None) -> str:
+    """The model to record for this turn, for the audit row and the checkpoint row.
+
+    The RM's own choice when they made one (payload.modelChoice, carried in the state as requested_model), and
+    otherwise the model that actually answered: the first one that completed an LLM call in this query, taken
+    from the query's token totals. Those two are the same model on almost every turn, and where they differ the
+    RM's choice is the one the record should show.
+
+    "" only when the RM chose nothing and no LLM call completed — a turn that broke before it reached a model.
+    """
+    requested = str((final_state or {}).get("requested_model") or "")
+    if requested:
+        return requested
+    usage = query_token_usage()
+    return usage.model if usage else ""
 
 
 # --- query outcome, quality signals and audit -------------------------------------------------------------------

@@ -18,6 +18,10 @@ APP_LOGGER_NAME = "rm_agent"
 # app.components uses stdlib loggers (it must not import app.*); they share the app handlers.
 _COMPONENTS_LOGGER_NAME = "app.components"
 _OBSERVABILITY_LOGGER_NAME = "app.observability"
+# Third-party loggers worth keeping: the span exporter's failures are the only sign that traces are not reaching
+# Arize AX, and without this they go to stderr unformatted and uncorrelated. Installed at WARNING (see
+# configure_logging), so they stay quiet while the app itself runs at DEBUG.
+_LIBRARY_LOGGER_NAMES = ("opentelemetry", "arize")
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -47,6 +51,7 @@ def configure_logging(level: int | str | None = None) -> None:
         log_file=_log_path(settings.LOG_FILE),
         audit_log_file=_log_path(settings.AUDIT_LOG_FILE),
         loggers=(APP_LOGGER_NAME, _COMPONENTS_LOGGER_NAME, _OBSERVABILITY_LOGGER_NAME),
+        library_loggers=_LIBRARY_LOGGER_NAMES,
     )
 
 

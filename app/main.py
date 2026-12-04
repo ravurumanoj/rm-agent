@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 import logging
@@ -14,15 +15,19 @@ from fastapi.responses import JSONResponse
 from app.config import settings
 from app.constants import (
     CORRELATION_ID_HEADER,
+    DEFAULT_EXECUTOR_WORKERS,
     DOCS_URL,
     HEALTH_STATUS_DEGRADED,
     HEALTH_STATUS_HEALTHY,
+    LLM_BLOCKING_POOL_WORKERS,
+    MCP_BLOCKING_POOL_WORKERS,
     OPENAPI_URL,
     REDOC_URL,
 )
 from app.db.session import init_db, ping_db
 from app.routes.agent import router as agent_router
 from app.routes.webhook import router as webhook_router
+from app.services.map_reduce import max_parallel as map_reduce_max_parallel
 from app.services.network import configure_network_environment
 from app.services.observability import configure_observability, shutdown_observability
 from app.services.recovery import start_recovery_sweeper
@@ -31,11 +36,27 @@ from app.services.sse_listener import start_sse_listener
 from app.utils.logger import configure_logging, logger, reset_correlation_id, set_correlation_id
 
 
+def _size_default_executor() -> int:
+    """Give asyncio.to_thread a pool sized for this app instead of for the machine's core count.
+
+    The interpreter's default is min(32, cpu_count + 4) — five or six workers on a small container — and every
+    blocking call the app makes through asyncio.to_thread shares it: the database writes, the state
+    serialisation, the elicitation poll that is running while the RM has a card open. A handful of those at once
+    is enough to make the rest wait, and a call waiting for a worker has not started, so the wait looks exactly
+    like the dependency being slow. (The LLM and MCP calls have pools of their own; see app/utils/blocking.py.)
+    """
+    executor = ThreadPoolExecutor(max_workers=DEFAULT_EXECUTOR_WORKERS, thread_name_prefix="asyncio-default")
+    asyncio.get_running_loop().set_default_executor(executor)
+    return DEFAULT_EXECUTOR_WORKERS
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     sse_task: asyncio.Task | None = None
     # Background workers that must be stopped on shutdown, alongside the SSE listener.
     workers: list[asyncio.Task] = []
+    # Before anything else: the first to_thread call would otherwise create the interpreter's small default pool.
+    default_executor_workers = _size_default_executor()
 
     def _log_task_result(name: str):
         def _done(task: asyncio.Task) -> None:
@@ -77,6 +98,13 @@ async def _lifespan(app: FastAPI):
             "phoenix_local_mode": settings.PHOENIX_LOCAL_MODE,
             "enable_file_logging": settings.ENABLE_FILE_LOGGING,
             "log_file": settings.LOG_FILE,
+            # How much this process can actually do at once. Every one of these was previously decided by the
+            # machine's core count, which is what made a large turn queue up invisibly.
+            "default_executor_workers": default_executor_workers,
+            "llm_pool_workers": LLM_BLOCKING_POOL_WORKERS,
+            "mcp_pool_workers": MCP_BLOCKING_POOL_WORKERS,
+            "map_reduce_max_parallel": map_reduce_max_parallel(),
+            "map_reduce_chunk_tokens": settings.MAP_REDUCE_CHUNK_TOKENS,
         },
     )
     missing = {group: keys for group, keys in settings.missing_runtime_settings().items() if keys}

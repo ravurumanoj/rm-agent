@@ -6,7 +6,9 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.agents.base import BaseAgent
 from app.agents.formatting import (
+    format_empty_lookups,
     format_entities,
+    format_hitl_records,
     format_metadata_block,
     format_plan,
     format_refetch_instructions,
@@ -44,6 +46,8 @@ class SufficiencyAgent(BaseAgent):
                 "refetch_history": format_refetch_instructions(state.get("refetch_history") or []),
                 "evidence": "\n\n".join((state.get("evidence") or {}).values()) or "(no agent output)",
                 "retrieval_issues": format_retrieval_issues(state.get("agent_results") or {}),
+                "empty_lookups": format_empty_lookups(state.get("agent_results") or {}),
+                "settled_with_rm": format_hitl_records(state.get("hitl_records") or []) or "(nothing asked)",
             }
         )
         logger.debug("[SUFF] user_prompt=%s", preview(user_prompt))

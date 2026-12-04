@@ -20,7 +20,9 @@ from app.constants import (
 )
 from app.schemas.agent import WebhookEvent
 from app.services.chat_history import load_history, rollup_summary
-from app.observability import query_context, record_failure, record_output, set_attributes, start_trace
+from app.observability import Attr, query_context, record_failure, record_output, set_attributes, start_trace
+from app.services.hitl import HitlBudget, current_hitl_budget
+from app.utils.timeouts import current_turn_limit
 from app.services.unique_cancellation import CancellationWatcher, TurnCancelledError, current_cancellation
 from app.services.unique_chat import (
     STEP_CANCELLED,
@@ -342,6 +344,10 @@ async def _answer_event(
     # Holds how far the graph got, so a turn cancelled by its own limit can still be answered from what it
     # gathered. Mutated by the runner, read by _reply_timed_out (app/graph/salvage.py).
     snapshot_token = current_snapshot.set(TurnSnapshot())
+    # What this turn has spent waiting on the RM: capped so questions cannot keep a turn open for ever, and
+    # subtracted from the turn's latency so waiting is never counted as work (app/services/hitl.py).
+    budget = HitlBudget()
+    hitl_token = current_hitl_budget.set(budget)
     started_at = now_iso()
     t0 = time.perf_counter()
     # One trace per query: identity first, then the root span, a new trace  that covers the whole turn: history load, graph and reply delivery, so its latency is the turn's.
@@ -360,20 +366,25 @@ async def _answer_event(
         try:
             # The turn limit covers the work, history load included, until the answer is ready.
             async with asyncio.timeout(_graph_budget()) as turn_limit:
-                # An empty block when unavailable: run_turn then falls back to the in-process history.
-                history = await history_task
-                # resume_context is where the answer goes if this pod dies mid-turn: it is the only record of
-                # the placeholder message id, which another instance would need to deliver the reply.
-                result = await run_turn(
-                    session_id=ctx.chat_id, message=user_text, metadata=metadata, history_block=history.block,
-                    assistant_id=ctx.assistant_id,
-                    entrypoint=ENTRYPOINT_WEBHOOK,
-                    # The model travels with the context so a resumed turn answers on the model the RM picked.
-                    requested_model=model,
-                    resume_context={**asdict(ctx), "requested_model": model},
-                    # Kept in the graph state, so every checkpoint carries them for a resumed run.
-                    mcp_servers=mcp_servers or [],
-                )
+                # Published so a node that waits on the RM can give the limit that time back (excuse_wait).
+                limit_token = current_turn_limit.set(turn_limit)
+                try:
+                    # An empty block when unavailable: run_turn then falls back to the in-process history.
+                    history = await history_task
+                    # resume_context is where the answer goes if this pod dies mid-turn: it is the only record
+                    # of the placeholder message id, which another instance would need to deliver the reply.
+                    result = await run_turn(
+                        session_id=ctx.chat_id, message=user_text, metadata=metadata, history_block=history.block,
+                        assistant_id=ctx.assistant_id,
+                        entrypoint=ENTRYPOINT_WEBHOOK,
+                        # The model travels with the context so a resumed turn answers on the model the RM picked.
+                        requested_model=model,
+                        resume_context={**asdict(ctx), "requested_model": model},
+                        # Kept in the graph state, so every checkpoint carries them for a resumed run.
+                        mcp_servers=mcp_servers or [],
+                    )
+                finally:
+                    current_turn_limit.reset(limit_token)
             # Reply delivery has no span of its own: its time is part of the root span and shown on it.
             stage, delivery_started = "reply delivery", time.perf_counter()
             await _deliver(ctx, result, started_at=started_at)
@@ -406,11 +417,23 @@ async def _answer_event(
             set_attributes(span, {"app.webhook.success": False})
             return
         finally:
+            # Waiting on the RM is not the turn's own work, so the trace says how much of its wall clock was.
+            set_attributes(span, {
+                Attr.HITL_COUNT: budget.rounds,
+                Attr.TURN_COMPUTE_MS: max(round((time.perf_counter() - t0 - budget.waited_seconds) * 1000), 0),
+            })
             current_step_logger.reset(token)
             current_progress.reset(progress_token)
             current_cancellation.reset(cancellation_token)
             current_snapshot.reset(snapshot_token)
             current_chat_context.reset(chat_token)
+            current_hitl_budget.reset(hitl_token)
+            # Backstop, and a no-op on every path above, which all close the bar themselves. It is here for the
+            # one that reaches none of them: the background task being cancelled outright (a shutdown, a dropped
+            # connection), which is not an Exception and so is caught by nothing. A bar left open keeps its last
+            # percentage on that message for good, which is what the RM would see on their next page load.
+            # Last in the block so that if the close itself is cut short, nothing above it has been skipped.
+            await progress.finish(failed=True)
 
         logger.info(
             "[WEBHOOK] handled chat_id=%s event=%s duration_ms=%s history_chars=%s reply_length=%s citations=%s reply=%s",
@@ -418,10 +441,14 @@ async def _answer_event(
             len(result.citations), preview(result.reply),
         )
         set_attributes(span, {"app.webhook.success": True, "app.reply_length": len(result.reply)})
-        # The RM has their answer, so the summariser's LLM call costs them nothing. Deliberately placed here:
-        # outside the turn limit (which this turn may have nearly spent), and past the early-exit branches above,
-        # which all return - a stopped, timed-out or failed turn is not worth summarising, and the next turn's
-        # rollup folds the turns this one skipped. Never raises.
+
+    # The RM has their answer, so the summariser's LLM call costs them nothing. Deliberately placed here: outside
+    # the turn limit (which this turn may have nearly spent), outside the root span (housekeeping belongs in no
+    # trace of the RM's, and its tokens in no turn's totals), and past the early-exit branches, which all return -
+    # a stopped, timed-out or failed turn is not worth summarising, and the next turn's rollup folds the turns this
+    # one skipped. Never raises. The identity is re-bound so the call still acts as the RM in Unique; the model is
+    # not, so the summariser runs on the configured chain rather than the model this turn requested.
+    with use_unique_identity(ctx.user_id, ctx.company_id):
         await rollup_summary(ctx, history)
 
 

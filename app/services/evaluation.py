@@ -119,7 +119,13 @@ class EvaluationManager:
     ) -> list[EvaluationResult]:
         names = selected_names or self.names()
         tasks = [self._run_one(name, context) for name in names]
-        return await asyncio.gather(*tasks)
+        results = await asyncio.gather(*tasks)
+        # The turn's own line reports only the ones that failed; this is where the whole set and each score is.
+        logger.debug(
+            "[EVAL] completed evaluators=%s results=%s",
+            names, {result.name: (result.passed, result.score) for result in results},
+        )
+        return results
 
     async def _run_one(self, name: str, context: EvaluationContext) -> EvaluationResult:
         evaluator = self.get(name)

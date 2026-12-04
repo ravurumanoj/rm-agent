@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from app.agents.agent_result import build_agent_result
-from app.components.resilience import AUTH_REQUIRED, CIRCUIT_OPEN, TIMED_OUT, ErrorKind
+from app.components.resilience import AUTH_REQUIRED, CIRCUIT_OPEN, ENTITLEMENT_DENIED, TIMED_OUT, ErrorKind
 from app.constants import (
     AGENT_ADMIN,
     AGENT_STATUS_ERROR,
@@ -100,6 +100,10 @@ def _failure_reason(result: AgentResult) -> str:
         verb = "are" if phrase.endswith("connectors") else "is"
         return f", {phrase} {verb} not connected (use Connect above the message box)"
     kinds = {record.error_kind for record in result.tool_calls if not record.succeeded}
+    # Said before the technical reasons, and without mentioning Connect: the source answered, it just will not
+    # hand this data to this user, and there is nothing for them to press.
+    if ENTITLEMENT_DENIED in kinds:
+        return ", that data isn't available to you"
     if result.terminated_reason == AGENT_TERMINATED_TIMEOUT or TIMED_OUT in kinds:
         return ", it took too long to respond"
     if result.error or kinds & {ErrorKind.RETRYABLE.value, CIRCUIT_OPEN}:
@@ -130,6 +134,8 @@ def make_agent_node(agent: SupportsRun, node_name: str) -> NodeFn:
         result = await agent.run(payload["task"])
         return {
             "agent_results": {result.agent: result},
+            # Lifted out of the result so every later node reads it the same way, wherever it was decided.
+            "hitl_records": list(result.hitl),
             "node_trace": [f"{node_name}:{result.status}"],
         }
 

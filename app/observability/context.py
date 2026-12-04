@@ -101,7 +101,9 @@ def query_context(
 # These queries are pasted into the Arize custom metric editor by hand; the app code does not use them.
 # They follow Arize AQL: one SELECT over FROM model (the span table), no GROUP BY or subqueries; a column with dots
 # is wrapped in double quotes ("attributes.app.query.outcome"); FILTER (WHERE ...) scopes one aggregate; there is no
-# IN or COALESCE (use OR and CASE WHEN ... IS NULL instead).
+# IN or COALESCE (use OR and CASE WHEN ... IS NULL instead), and no CAST.
+# Numbers: SUM and AVG need a numeric column. Custom app.* attributes come back as strings, so aggregate the
+# OpenInference keys instead (llm.token_count.*, latency_ms); = and FILTER (WHERE ...) on app.* work either way.
 # Columns used: name (span name), "status_code" ('OK' or 'ERROR'), latency_ms (span duration, per span),
 # "attributes.<key>".
 # If your Arize version names a column differently, change it in the editor.
@@ -179,8 +181,14 @@ WHERE name = 'query' AND "attributes.app.query.tool_call_count" > 0
 # How it works : Counts TOOL spans, one per call (retries of one call stay inside that call's span).
 # Usage        : AQL has no GROUP BY, so the split by tool is done by the widget: group by "attributes.tool.name".
 #                One tool name per row appears on its own, including tools added later.
-# Widget       : Pivot table, group by dimension "attributes.tool.name", with 2c, 2d and 2a as the columns
-#                (calls, failed calls, failure rate). See the dashboard recipe at the end of this module.
+# Widget       : Pivot table, one row per tool, and it needs no saved metric: row dimension "attributes.tool.name",
+#                widget filter "attributes.openinference.span.kind" = 'TOOL', value dimension latency_ms with the
+#                metric Count - that counts the spans, as every span has a latency. The value picker lists numeric
+#                dimensions only, so the tool name goes in the row, never in the value; an "(empty)" row means the
+#                span kind filter is missing. 2d is this same table with one filter more. A failure rate column
+#                (2a) belongs in THIS table, not in 2d's: a widget filter is ANDed with the metric's own WHERE, so
+#                next to 2d's 'ERROR' filter 2a would have only failures in its denominator and always read 100 %.
+#                See the dashboard recipe at the end of this module.
 # ------------------------------------------------------------------------------------------------------------------
 ARIZE_METRIC_TOOL_CALLS = """
 SELECT COUNT(*)
@@ -193,7 +201,10 @@ WHERE "attributes.openinference.span.kind" = 'TOOL'
 # Description  : How many tool calls still failed after their retries; grouped by tool name, the failures per tool.
 # How it works : Counts TOOL spans with status ERROR, the numerator of 2a.
 # Notes        : A call that worked but found no data counts as a success, so it is not in here.
-# Widget       : Pivot table next to 2c and 2a (see 2c); also useful as a single value tile for the window total.
+# Widget       : A second pivot table beside 2c's, set up the same way, plus the widget filter "status_code" =
+#                'ERROR'. A tool with no failures has no row at all, so read the full tool list from 2c's table.
+#                Also useful as a single value tile (Statistic widget) for the window total; that widget shows one
+#                number and has no group by, so a per-tool tile needs one saved copy of the query per tool.
 # ------------------------------------------------------------------------------------------------------------------
 ARIZE_METRIC_TOOL_CALLS_FAILED = """
 SELECT COUNT(*) FILTER (WHERE "status_code" = 'ERROR')
@@ -244,14 +255,18 @@ WHERE name = 'query' AND "attributes.app.query.outcome" IS NOT NULL
 # ------------------------------------------------------------------------------------------------------------------
 # Title        : 4b. Map-reduce token consumption
 # Description  : Total tokens used by the internal LLM calls of map-reduce.
-# How it works : Sum of app.map_reduce.token_count.total over all map-reduce step spans.
-# Notes        : Their cost is in Arize AX's own cost columns too: each of those calls has a content-free LLM span.
+# How it works : Sums the token counts of those calls' own LLM spans, picked out by their call name: app.llm_call is
+#                the dotted path of the call, e.g. portfolio_agent.react.step_2.map_reduce.map.part_1.
+# Notes        : It reads the LLM spans, not the step span's app.map_reduce.token_count.total, because SUM needs a
+#                numeric column and custom app.* attributes come back as strings (see the AQL notes above). The
+#                number is the same: a step's totals are exactly these calls. Prompt + completion, because Arize AX
+#                treats llm.token_count.total as optional. Their cost is in Arize AX's own cost columns too.
 # Widget       : Time series, or a single value tile for the total.
 # ------------------------------------------------------------------------------------------------------------------
 ARIZE_METRIC_MAP_REDUCE_TOKENS = """
-SELECT SUM("attributes.app.map_reduce.token_count.total")
+SELECT SUM("attributes.llm.token_count.prompt") + SUM("attributes.llm.token_count.completion")
 FROM model
-WHERE name = 'step.map_reduce_tool_output' OR name = 'step.map_reduce_evidence'
+WHERE "attributes.app.llm_call" LIKE '%map_reduce%'
 """
 
 # ------------------------------------------------------------------------------------------------------------------

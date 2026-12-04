@@ -39,6 +39,10 @@ TIMED_OUT = "timeout"
 # error_kind recorded when a data connector (MCP server) is not connected or not enabled for the user: only the RM
 # can fix it, by connecting the connector in the Unique chat, so it is never retried and never trips a breaker
 AUTH_REQUIRED = "auth_required"
+# error_kind recorded when the source worked fine and refused the data: this RM is not entitled to those records.
+# Kept apart from AUTH_REQUIRED because the two need opposite things said to the RM — connecting fixes a missing
+# connector and fixes nothing here, so the Connect button must never be offered for this.
+ENTITLEMENT_DENIED = "entitlement_denied"
 # error_kinds that mean the dependency failed, not the request: neither a retry in this turn nor a re-plan fixes them
 TECHNICAL_ERROR_KINDS = frozenset({ErrorKind.RETRYABLE.value, TIMED_OUT, CIRCUIT_OPEN})
 
@@ -53,6 +57,25 @@ class ConnectorAuthError(PermissionError):
     def __init__(self, connector: str) -> None:
         self.connector = connector
         super().__init__(connector_not_connected_message(connector))
+
+
+class EntitlementError(PermissionError):
+    """The source answered and refused: this user may not see the records that were asked for."""
+
+    def __init__(self, detail: str, connector: str = "") -> None:
+        self.connector = connector
+        super().__init__(entitlement_denied_message(detail, connector))
+
+
+def entitlement_denied_message(detail: str = "", connector: str = "") -> str:
+    """The one wording used wherever data is withheld, so nothing ever tells the RM to reconnect instead.
+
+    Deliberately says nothing about how to fix it: whether this RM should have access is a question for whoever
+    administers entitlements, not something the assistant or the Connect button can settle.
+    """
+    source = f"The {connector} source" if connector else "The source"
+    said = f" It reported: {detail}" if detail.strip() else ""
+    return f"{source} refused this data: it is not available to this user.{said}"
 
 
 def connector_not_connected_message(connector: str = "") -> str:

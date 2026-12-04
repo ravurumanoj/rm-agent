@@ -120,6 +120,16 @@ class ExtractedEntities(BaseModel):
             "earlier reply."
         ),
     )
+    # Set by the code, never by the model: app/graph/nodes/terminal_nodes.py sets it when a question put to the
+    # RM went unanswered and the turn is going on with the IDs it already has.
+    proceed_with_partial_scope: bool = Field(
+        default=False,
+        description=(
+            "True only when the RM was asked for the missing portfolio IDs and did not answer, so the turn runs "
+            "on the IDs already known and the answer says it covered only part of the request. Never set this "
+            "yourself: ask instead."
+        ),
+    )
 
     @field_validator("portfolio_ids")
     @classmethod
@@ -198,6 +208,35 @@ class ExecutionPlan(BaseModel):
         return not self.stages
 
 
+class ClarificationForm(BaseModel):
+    """How to put a question to the RM as a form card they answer without leaving the turn.
+
+    Filled whenever intent is needs_clarification. Options become a selector, so the RM picks instead of
+    typing; leaving them out gives a plain text box, which is the right shape for an open question.
+    """
+
+    options: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Two to five short choices the RM picks from, each a complete answer in itself (for example "
+            "'Last quarter' / 'Year to date', or 'Mrs A Smith - PF-1001' / 'Mr B Smith - PF-2002'). Leave empty "
+            "when the answer cannot be listed, such as asking for IDs the RM has to type."
+        ),
+    )
+    allow_text: bool = Field(
+        default=True,
+        description="Also offer a free-text box next to the options, for an answer none of them covers.",
+    )
+    default_option: str = Field(
+        default="",
+        description=(
+            "The option to assume, word for word from options, if the RM does not answer in time. Set it only "
+            "when going ahead on that assumption is safe and obvious. Leave it empty when a wrong guess would "
+            "mislead the RM, when the choice changes whose data is read, or when there are no options."
+        ),
+    )
+
+
 class OrchestratorDecision(BaseModel):
     """Single decision schema returned by the orchestrator in every phase."""
 
@@ -213,8 +252,9 @@ class OrchestratorDecision(BaseModel):
         description=(
             "Decided by the ordered checks in the system prompt, first match wins. unsafe: any part matches the "
             "unsafe list. out_of_scope: any part is clearly out of scope (a work question the firm's internal "
-            "documents could answer is in scope). greeting: only a greeting, small talk, thanks, a goodbye or a "
-            "question about what you can do. needs_clarification: in scope but a mandatory detail is missing. "
+            "documents could answer is in scope). greeting: only a greeting, small talk, thanks, a goodbye, a "
+            "question about what you can do, or one answerable from the request context alone such as which "
+            "client email address is on file. needs_clarification: in scope but a mandatory detail is missing. "
             "data_request: in scope and the agents can answer it."
         ),
     )
@@ -252,6 +292,13 @@ class OrchestratorDecision(BaseModel):
             "what is missing. Null for other intents."
         ),
     )
+    clarification: ClarificationForm | None = Field(
+        default=None,
+        description=(
+            "Fill this alongside clarification_question so the RM can answer in one tap instead of typing. "
+            "Null for other intents, and null when the question has no listable answers."
+        ),
+    )
 
     @model_validator(mode="after")
     def _require_fields_for_intent(self) -> "OrchestratorDecision":
@@ -268,13 +315,22 @@ class OrchestratorDecision(BaseModel):
         return self
 
     def _check_portfolio_scope(self) -> None:
-        """Portfolio tools need IDs, and a stated portfolio count must be fully covered before running."""
+        """Portfolio tools need IDs, and a stated portfolio count must be fully covered before running.
+
+        Both checks only apply to a plan that actually fetches portfolio data. A plan without that agent — an
+        admin-only answer about a policy or a procedure, say — needs no ID at all, even when the RM mentioned
+        a number of accounts somewhere else in the same message.
+        """
+        if AGENT_PORTFOLIO not in self.plan.agents:
+            return
         ids = self.entities.portfolio_ids
-        if AGENT_PORTFOLIO in self.plan.agents and not ids:
+        if not ids:
             raise ValueError(
                 "The plan uses the portfolio agent but entities.portfolio_ids is empty. Extract the IDs the RM typed, "
                 "or set intent to needs_clarification and ask the RM for them."
             )
+        if self.entities.proceed_with_partial_scope:
+            return  # the RM was asked for the rest and did not answer; the answer will say it is partial
         expected = self.entities.expected_portfolio_count
         if expected and len(ids) < expected:
             raise ValueError(
