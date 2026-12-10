@@ -20,6 +20,7 @@ from app.constants import AGENT_STATUS_ERROR, VERDICT_PARTIAL, VERDICT_REPLAN, V
 from app.graph.state import GraphState
 from app.schemas.agent_io import AgentResult
 from app.observability import record_current_failure, record_current_retry
+from app.prompts.agent_catalog import format_agent_capabilities
 from app.prompts.sufficiency import SUFFICIENCY_SYSTEM_PROMPT, SUFFICIENCY_USER_TEMPLATE
 from app.schemas.orchestrator import ExtractedEntities
 from app.schemas.sufficiency import SufficiencyVerdict
@@ -43,6 +44,7 @@ class SufficiencyAgent(BaseAgent):
                 "context_block": format_metadata_block(state.get("metadata") or {}),
                 "known_entities": format_entities(state.get("entities") or ExtractedEntities()),
                 "plan_overview": format_plan(state.get("plan")),
+                "agent_capabilities": format_agent_capabilities(state.get("agent_results") or {}),
                 "refetch_history": format_refetch_instructions(state.get("refetch_history") or []),
                 "evidence": "\n\n".join((state.get("evidence") or {}).values()) or "(no agent output)",
                 "retrieval_issues": format_retrieval_issues(state.get("agent_results") or {}),

@@ -46,24 +46,24 @@ _HEADING_OR_RULE = re.compile(r"^\s*(#|\||>?\s*$|-{3,})")
 
 
 def observability_config() -> ObservabilityConfig:
-    """PHOENIX_LOCAL_MODE=true: local Phoenix over OTLP. false: Arize AX with space id and API key."""
-    local = settings.PHOENIX_LOCAL_MODE
+    """ARIZE_LOCAL_MODE=true: local Phoenix over OTLP. false: Arize AX with space id and API key."""
+    local = settings.ARIZE_LOCAL_MODE
     return ObservabilityConfig(
-        enabled=settings.PHOENIX_ENABLED,
+        enabled=settings.ARIZE_ENABLED,
         service_name=settings.APP_NAME,
         service_version=settings.VERSION,
-        project_name=settings.PHOENIX_PROJECT_NAME,
+        project_name=settings.ARIZE_PROJECT_NAME,
         backend=BACKEND_OTLP if local else BACKEND_ARIZE,
-        endpoint=settings.PHOENIX_OTLP_ENDPOINT if local else _arize_endpoint(),
-        space_id=settings.PHOENIX_SPACE_ID.strip(),
-        api_key=settings.PHOENIX_API_KEY.strip(),
+        endpoint=settings.ARIZE_OTLP_ENDPOINT if local else _arize_endpoint(),
+        space_id=settings.ARIZE_SPACE_ID.strip(),
+        api_key=settings.ARIZE_API_KEY.strip(),
         certificate_file=settings.SSL_CA_CERT_PATH.strip(),
-        content_mode=settings.PHOENIX_CAPTURE_MESSAGE_CONTENT,
+        content_mode=settings.ARIZE_CAPTURE_MESSAGE_CONTENT,
         # Optional setting: a config that does not define it keeps the default trim width of short mode.
-        content_edge_chars=getattr(settings, "PHOENIX_CONTENT_EDGE_CHARS", 200),
-        llm_provider_label=settings.PHOENIX_LLM_PROVIDER.strip(),
-        tiktoken_estimates=settings.PHOENIX_TIKTOKEN_ESTIMATE,
-        instrument_langchain=settings.PHOENIX_LANGCHAIN_AUTO_INSTRUMENT,
+        content_edge_chars=getattr(settings, "ARIZE_CONTENT_EDGE_CHARS", 200),
+        llm_provider_label=settings.ARIZE_LLM_PROVIDER.strip(),
+        tiktoken_estimates=settings.ARIZE_TIKTOKEN_ESTIMATE,
+        instrument_langchain=settings.ARIZE_LANGCHAIN_AUTO_INSTRUMENT,
     )
 
 
@@ -76,8 +76,8 @@ def shutdown_observability() -> None:
 
 
 def _arize_endpoint() -> str:
-    """The deployed endpoint; a local PHOENIX_OTLP_ENDPOINT is never sent to Arize (empty = Arize default)."""
-    endpoint = settings.PHOENIX_DEPLOYED_OTLP_ENDPOINT.strip() or settings.PHOENIX_OTLP_ENDPOINT.strip()
+    """The deployed endpoint; a local ARIZE_OTLP_ENDPOINT is never sent to Arize (empty = Arize default)."""
+    endpoint = settings.ARIZE_DEPLOYED_OTLP_ENDPOINT.strip() or settings.ARIZE_OTLP_ENDPOINT.strip()
     return "" if (urlparse(endpoint).hostname or "") in _LOCAL_HOSTS else endpoint
 
 

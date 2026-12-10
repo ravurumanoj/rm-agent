@@ -274,10 +274,17 @@ def missing_contact_form() -> ClarificationForm:
 
 
 def conflict_form() -> ClarificationForm:
-    """No default: changing or keeping a stored address on a guess is not something to decide for the RM."""
+    """The three answers there are, and nothing else to type.
+
+    No default: changing or keeping a stored address on a guess is not something to decide for the RM.
+    No free text either, because settle_conflicts acts on the choice alone - a box whose contents are read by
+    nothing would invite the RM to type an address that is then silently dropped. The question names both
+    addresses, so each choice is unambiguous without one. An RM who meant a third address dismisses the card,
+    which leaves the stored address untouched, and sends it in a message, where rule 1 can accept it.
+    """
     return ClarificationForm(
         options=[REPLACE_STORED_EMAIL, KEEP_BOTH_EMAILS, NEW_EMAIL_IS_WRONG],
-        allow_text=True,
+        allow_text=False,
         default_option="",
     )
 

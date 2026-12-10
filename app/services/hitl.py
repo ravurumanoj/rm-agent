@@ -51,7 +51,7 @@ from app.services.unique_chat import (
     current_step_logger,
 )
 from app.utils.logger import logger, preview
-from app.utils.timeouts import excuse_wait
+from app.utils.timeouts import excused_wait
 
 
 @dataclass
@@ -169,12 +169,14 @@ async def ask(request: HitlRequest) -> HitlAnswer:
     if steps is not None:
         await steps.start(step_key, HITL_STEP_TEXT)
     try:
-        answer = await _run(ctx, request, timeout=timeout)
+        # The RM's thinking time is not the turn's work, and the room for it is made before the wait rather
+        # than credited after it: a node whose own limit is shorter than the question's would otherwise expire
+        # mid-wait, cancelling the question and leaving no deadline left to move. Whatever the RM does not use
+        # is handed back as the block exits, so the limits stay as tight as ever on the work itself.
+        with excused_wait(timeout):
+            answer = await _run(ctx, request, timeout=timeout)
     finally:
         waited = time.perf_counter() - started
-        # The RM's thinking time is not the turn's work: give both deadlines that long back before anything
-        # downstream can trip over them, and record it so the traces stay honest.
-        excuse_wait(waited)
         if budget is not None:
             budget.record(waited)
         set_current_attributes({Attr.HITL_WAIT_MS: round(waited * 1000)})

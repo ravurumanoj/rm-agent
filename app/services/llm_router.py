@@ -113,6 +113,19 @@ def requested_model() -> str:
     return _requested_model.get()
 
 
+def node_model() -> str:
+    """Model configured for the node making the current call, or "" when none is.
+
+    NODE_MODEL_OVERRIDES is keyed by graph node, exactly the keys NODE_TIMEOUT_OVERRIDES uses, so one node can
+    be pinned to its own model without touching any other. An LLM call's name carries its node first
+    ("final_agent", "orchestrator.routing"), so the node is whatever comes before the first dot. Read with
+    getattr so a config that does not define the setting simply has no overrides.
+    """
+    node = current_llm_call_name().split(".", 1)[0]
+    overrides = getattr(settings, "NODE_MODEL_OVERRIDES", None) or {}
+    return str(overrides.get(node, "")).strip()
+
+
 class LLMRouter:
     """Route LLM calls across a model chain with fallback; each model goes to the provider that serves it."""
 
@@ -145,11 +158,17 @@ class LLMRouter:
         self._max_delay = settings.LLM_RETRY_MAX_DELAY if max_delay is None else max_delay
 
     def _chain(self) -> list[str]:
-        """Models to try for this call: the turn's requested model first (if any), then the configured chain."""
-        requested = _requested_model.get()
-        if not requested:
+        """Models to try for this call, in order: the node's own model when one is configured for it, then the
+        turn's requested model, then the configured chain.
+
+        Each of the first two may be empty and is then simply left out, so a node with no override and a turn
+        with no requested model get the configured chain exactly as before. Whatever comes first is only the
+        primary: the models behind it stay as fallbacks, so a pinned model that fails still falls back.
+        """
+        preferred = [model for model in (node_model(), _requested_model.get()) if model]
+        if not preferred:
             return self._models
-        return list(dict.fromkeys([requested, *self._models]))
+        return list(dict.fromkeys([*preferred, *self._models]))
 
     def _provider_for(self, model: str) -> str:
         if self._pin_provider:
@@ -297,6 +316,13 @@ class LLMRouter:
                             if yielded_any
                             else _fallback_note(models[index + 1] if index + 1 < len(models) else "")
                         )
+                        # Output already streamed was paid for, so record it before the failure: the span then
+                        # reports the tokens the call actually spent (estimated, as a broken stream reports no
+                        # usage) instead of none at all, and keeps the partial text as its output.
+                        if collected_chunks:
+                            record_llm_response(
+                                span, output="".join(collected_chunks), messages=messages, model=model
+                            )
                         _record_llm_failure(span, exc, model=model, provider=provider, then=then)
                         raise
                     if collected_chunks:
@@ -373,14 +399,22 @@ class LLMRouter:
                     "normal call instead", current_llm_call_name() or "-", model,
                     int((time.perf_counter() - started) * 1000), type(exc).__name__, exc,
                 )
+                # The answer now comes from the normal call, so the span must stop claiming a native stream:
+                # set at the start it would otherwise read true on every failed attempt.
+                set_attributes(span, {"app.llm.native_stream": False})
                 _record_llm_failure(span, exc, model=model, provider=LLM_PROVIDER_UNIQUE,
                                     then="answering with the normal call instead")
                 raise
+            delivered = bool((result.original_text or result.rendered_text).strip())
             record_llm_response(
                 span, output=result.original_text or result.rendered_text,
                 usage=normalize_token_usage(result.usage), messages=messages, model=model,
             )
-            set_attributes(span, {"app.llm.native_stream.references": len(result.references),
+            # Unique returned without raising, which is not the same as having answered: a result with no text is
+            # discarded by the caller and the normal call writes the answer instead (FinalAgent._stream_natively).
+            # The attribute follows the answer, not the call, so it is true only when the stream really produced one.
+            set_attributes(span, {"app.llm.native_stream": delivered,
+                                  "app.llm.native_stream.references": len(result.references),
                                   "app.llm.native_stream.stopped_by_user": result.stopped_by_user})
             logger.info(
                 "[LLM] native_stream_completed call=%s model=%s duration_ms=%s references=%s output=%s",

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 REACT_OPERATING_RULES = """\
-Tool calling (you have at most {max_iterations} steps, so plan them):
+Tool calling (by necessity, never by budget):
+- There is no quota of steps to use up and no number of steps to aim for. One step that covers the objective is \
+the ideal run; a further step is justified only by something the results so far do not answer, and never by \
+there being room for one.
 - Step 1: make every call the objective needs at once, in parallel. When a tool takes one ID, make one call per ID.
 - Later steps only fix a failed call or fill a gap that an earlier result revealed. When everything is covered, \
 stop calling tools and write the final message.

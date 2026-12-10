@@ -172,9 +172,10 @@ class ReActAgent(BaseAgent):
                         label, [record.connector for record in connector_records],
                     )
                     return result
-                system_prompt = self._system_prompt.format(max_iterations=self._config.max_iterations)
+                # Not formatted: the step limit is a backstop for a loop that misbehaves, not something the agent
+                # is told it may spend. It decides when to stop from the results in hand (app/prompts/react.py).
+                system_prompt = self._system_prompt
                 if guidance:
-                    # Appended after format(): text from the servers may contain braces.
                     system_prompt = f"{system_prompt}\n\n{guidance}"
                 runner = ReActRunner(
                     self.llm,
@@ -205,6 +206,7 @@ class ReActAgent(BaseAgent):
                 error=outcome.error,
             )
             result.hitl = hitl
+            result.available_tools = [tool.name for tool in tools]
             if settings.MAP_REDUCE_ENABLED:
                 # Level 1.5: each step's results passed level 1 on their own, but together they can still be
                 # over the trigger. Done here, inside the agent, so the agents of a stage condense their own

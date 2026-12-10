@@ -16,6 +16,7 @@ from app.constants import ADMIN_ALLOWED_MODELS, NODE_ADMIN_AGENT, SOURCE_REF_TOK
 from app.services.llm_router import requested_model
 from app.services.unique_sdk_client import configure_unique_sdk
 from app.utils.logger import logger
+from app.utils.markdown import tidy_markdown
 from app.utils.timeouts import node_timeout_seconds
 
 
@@ -182,4 +183,11 @@ class UniqueAdminAgentClient:
         if not text:
             raise ValueError("CLM assistant returned an empty answer")
         references = list(_get(response, "references") or [])
-        return ToolOutput(content=_link_citations(text, references), sources=_sources(text, references))
+        # Tidied here, where the external text enters, so every path downstream gets the same cleaned answer: the
+        # one the admin agent delivers as it stands (app/graph/nodes/answer_nodes.py: admin_direct_node), and the
+        # evidence the sufficiency check and the final agent read. Tidying one of them alone would make the two
+        # differ, and the evidence would then carry the answer twice. Runs after the markers are swapped in, so
+        # it also closes the gaps a dropped <sup> leaves behind.
+        return ToolOutput(
+            content=tidy_markdown(_link_citations(text, references)), sources=_sources(text, references)
+        )

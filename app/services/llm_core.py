@@ -33,7 +33,11 @@ def resolve_primary_model(provider: Optional[str] = None, model: Optional[str] =
 
 def provider_for_model(model: str, preferred: Optional[str] = None) -> str:
     """Provider that serves `model`: the preferred one (default LLM_PROVIDER) if it lists the model, else the
-    next provider that lists it; a model no provider lists goes to the preferred one with a warning."""
+    next provider that lists it.
+
+    A model no provider lists is still served, by the preferred one: the lists say where a model is known to
+    live, not which models are allowed, so a model named in NODE_MODEL_OVERRIDES (or picked for the turn) is
+    passed through whether or not it was listed."""
     preferred = active_provider(preferred)
     target = model.strip().lower()
     for candidate in (preferred, *(p for p in LLM_PROVIDER_ORDER if p != preferred)):
@@ -41,8 +45,9 @@ def provider_for_model(model: str, preferred: Optional[str] = None) -> str:
             if candidate != preferred:
                 logger.info("[LLM] model_provider_resolved model=%s provider=%s preferred=%s", model, candidate, preferred)
             return candidate
-    logger.warning(
-        "[LLM] model_not_listed model=%s provider=%s; add it to UNIQUE_MODELS or LLMAAS_MODELS", model, preferred
+    logger.info(
+        "[LLM] model_not_listed model=%s provider=%s; serving it on that provider. List it in UNIQUE_MODELS or "
+        "LLMAAS_MODELS to have it routed by name", model, preferred
     )
     return preferred
 

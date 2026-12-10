@@ -71,7 +71,10 @@ remain ({replan_count} of {max_replans} used). That is the case when:
    - a part of the request was given to no agent, or an agent the request needs did not run;
    - an objective missed part of the request, or targeted the wrong client, portfolio IDs, period, topic or \
 question;
-   - an agent did not call the tools its objective needed, or answered a different question than the one asked.
+   - an agent did not call a tool its objective needed, which <agent_capabilities> shows it had, or answered a \
+different question than the one asked. Never replan for data no agent has a tool for, and never because a listed \
+tool went uncalled where the evidence already covers that part: a capability that does not exist is a data gap \
+for partial, not something another round can fix.
    Add one refetch_instructions entry per agent to run: missing_information says what is missing; instruction \
 gives the corrected objective in full (what to retrieve, for which client and exactly which portfolio IDs, over \
 which period) and the result expected, different from the previous attempts.
@@ -122,6 +125,12 @@ SUFFICIENCY_USER_TEMPLATE = """\
 <executed_plan>
 {plan_overview}
 </executed_plan>
+
+<agent_capabilities>
+{agent_capabilities}
+</agent_capabilities>
+(What each agent is for, and the tools the agents that ran were able to call. An agent that did not run this turn
+lists no tools: that it has none listed never means it has none.)
 
 <previous_refetch_instructions>
 {refetch_history}

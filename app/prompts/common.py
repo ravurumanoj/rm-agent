@@ -70,7 +70,9 @@ any mix. Split them and return each ID as its own list item, never a combined st
 Drop only surrounding quotes, brackets and punctuation.
 - Remove duplicates and keep the RM's order.
 - These are not IDs: amounts, percentages, dates, years, quarters, times, counts ("4 portfolios"), phone numbers, \
-and security identifiers such as tickers or ISINs (those are holdings).
+and security identifiers such as tickers or ISINs (those are holdings). Nor are the codes and stand-ins of a \
+policy question: block or status codes ("NC01"), form, page or appendix references, and generic labels such as \
+"Account A" or "Account B". A question of that kind needs no ID at all.
 - Take IDs from the conversation, in this order, and stop at the first step that gives any:
   1. The RM's latest message. When it names any ID, those are the IDs: stop here and use only them.
   2. When the latest message names none but still needs portfolio data, go back through the RM's own messages \

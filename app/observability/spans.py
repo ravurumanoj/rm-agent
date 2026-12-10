@@ -375,6 +375,22 @@ def _describe(error: BaseException | str) -> str:
     return f"{type(error).__name__}: {text}"
 
 
+def json_text(value: Any) -> str:
+    """A dict, list or model as indented JSON text, for a span value whose shape matters more than its prose.
+
+    _mime_type tags it application/json, so Arize AX renders it as a structured, collapsible document instead of a
+    wall of text, and the indentation keeps it readable wherever the raw attribute is shown. Prefer _readable_text
+    when the value is mostly one long text, whose line breaks JSON escapes onto a single line.
+    """
+    return json.dumps(value, indent=2, ensure_ascii=False, default=_json_default)
+
+
+def _json_default(value: Any) -> Any:
+    """Whatever json.dumps cannot encode: a pydantic model as its JSON dict, anything else as its text."""
+    plain = _plain(value)
+    return plain if plain is not value else str(value)
+
+
 def _readable_text(value: Any) -> str:
     """A dict, list or model as indented, YAML-like text: multi-line strings keep their line breaks (JSON would escape
     them onto one long line), nested values are indented."""

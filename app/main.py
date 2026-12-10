@@ -94,8 +94,8 @@ async def _lifespan(app: FastAPI):
             "db_startup_required": settings.DB_STARTUP_REQUIRED,
             "sse_enabled": settings.SSE_ENABLED,
             "has_sse_webhook_url": bool(settings.SSE_WEBHOOK_URL.strip()),
-            "phoenix_enabled": settings.PHOENIX_ENABLED,
-            "phoenix_local_mode": settings.PHOENIX_LOCAL_MODE,
+            "arize_enabled": settings.ARIZE_ENABLED,
+            "arize_local_mode": settings.ARIZE_LOCAL_MODE,
             "enable_file_logging": settings.ENABLE_FILE_LOGGING,
             "log_file": settings.LOG_FILE,
             # How much this process can actually do at once. Every one of these was previously decided by the

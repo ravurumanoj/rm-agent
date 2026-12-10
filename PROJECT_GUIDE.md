@@ -337,10 +337,14 @@ All settings are read from the env file (section 2.3) and are defined, with defa
 | `LLM_RETRY_BACKOFF_MULTIPLIER` | `2.0` | Wait grows by this factor per retry |
 | `LLM_RETRY_MAX_DELAY` | `30.0` | Upper bound of a retry wait |
 | `RETRY_JITTER_RATIO` | `0.25` | Random spread on every retry wait (LLM, tools, admin agent), so parallel calls do not retry in lockstep |
+| `NODE_MODEL_OVERRIDES` | `{}` | JSON object pinning one graph node to its own model, keyed exactly like `NODE_TIMEOUT_OVERRIDES`, e.g. `{"final_agent": "mistral-medium-3-5-0"}`. A node with no entry keeps the normal order. Empty: nothing changes anywhere |
 
-Model order for a call: the webhook's `modelChoice` (if sent) → primary model → `LLM_FALLBACK_MODELS`.
+Model order for a call: the node's own model from `NODE_MODEL_OVERRIDES` (if set) → the webhook's `modelChoice`
+(if sent) → primary model → `LLM_FALLBACK_MODELS`. A node override only moves its model to the front, so the
+fallback chain behind it is unchanged: if that model fails, the rest are still tried in order.
 Each model goes to `LLM_PROVIDER` if that provider lists it, else to the other provider that lists it; a model
-neither lists goes to `LLM_PROVIDER` and logs a `model_not_listed` warning.
+neither lists is still served, by `LLM_PROVIDER`, and logs `model_not_listed` — the lists say where a model is
+known to live, not which models are allowed, so a model named in `NODE_MODEL_OVERRIDES` need not be listed.
 Authentication and bad-request errors are not retried; the next model is tried straight away. Each attempt is
 visible in the trace: a failed model's LLM span says why it failed and which model is tried next, and retries are
 `retry` events on the span (section 7).
@@ -356,7 +360,7 @@ visible in the trace: a failed model's LLM span says why it failed and which mod
 | `UNIQUE_STEPS_ENABLED` | `true` | Show per-step progress (orchestrator, agents, …) in the Unique chat while a turn runs |
 | `UNIQUE_STREAM_REPLY` | `true` | Push the reply to the chat in chunks before the final save (typing effect); used for answers Unique did not stream itself |
 | `UNIQUE_STREAM_CHUNK_WORDS` | `40` | Words per chunk when `UNIQUE_STREAM_REPLY=true` |
-| `UNIQUE_NATIVE_STREAMING` | `true` | Real streaming: Unique streams the final answer live (`Integrated.chat_stream_completion`) when the answer's model is served by Unique, and renders its `[sourceN]` citations from the `searchContext` we send. LLMaaS / fallback models and failed streams keep the replay and our own citation rendering |
+| `UNIQUE_NATIVE_STREAMING` | `true` | Real streaming: Unique streams the final answer live (`Integrated.chat_stream_completion`) when the answer's model is served by Unique, and renders its `[sourceN]` citations from the `searchContext` we send. LLMaaS / fallback models and failed streams keep the replay and our own citation rendering. Note that `NODE_MODEL_OVERRIDES["final_agent"]` decides the model here: pinning that node to a model Unique does not serve turns native streaming off with no error |
 
 ### 5.4 Webhook security
 
@@ -407,7 +411,7 @@ continues with what is left (stale summary + the turns it misses, or no history 
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `MAX_AGENT_ITERATIONS` | `3` | Reason → tool call → observe rounds per agent. An agent still holding tool calls when the last round is used up gets one extra LLM call to write its summary, so N rounds means up to N+1 LLM calls |
+| `MAX_AGENT_ITERATIONS` | `3` | Reason → tool call → observe rounds per agent. An agent still holding tool calls when the last round is used up gets one extra LLM call to write its summary, so N rounds means up to N+1 LLM calls. A backstop for a loop that misbehaves, not a budget: the number is never put in the agent's prompt, so it stops when the results answer the objective rather than when the rounds run out |
 | `AGENT_MAX_REPLAN_LOOPS` | `1` | How often the sufficiency check may send the turn back to the orchestrator to fetch more. Each round is checked, so N re-plans means the check runs up to N+1 times in a turn |
 | `AGENT_TOOL_TIMEOUT_SECONDS` | `90.0` | Time limit for one tool call |
 | `AGENT_MAX_PARALLEL_TOOL_CALLS` | `8` | Tool calls an agent runs at once |
@@ -491,21 +495,21 @@ created if missing. Existing tables are left untouched: a column added to a mode
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `PHOENIX_ENABLED` | `true` | Send traces; if the collector or the packages are missing, the app runs without tracing |
-| `PHOENIX_LOCAL_MODE` | `false` | `true`: local Phoenix at `PHOENIX_OTLP_ENDPOINT` (checked for reachability at startup). `false`: deployed collector. |
-| `PHOENIX_OTLP_ENDPOINT` | `http://127.0.0.1:6006/v1/traces` | Local collector |
-| `PHOENIX_DEPLOYED_OTLP_ENDPOINT` | | Deployed / enterprise collector |
-| `PHOENIX_SPACE_ID`, `PHOENIX_API_KEY` | | Deployed mode authentication (sent as `space_id` and `api_key` headers) |
-| `PHOENIX_PROJECT_NAME` | `rm-agent` | Project name in Phoenix / Arize |
-| `PHOENIX_CAPTURE_MESSAGE_CONTENT` | `full` | How much content spans carry: `full` = prompts and replies on LLM spans, input and output on the query, node, agent and tool spans; `short` = the same, every text trimmed to `PHOENIX_CONTENT_EDGE_CHARS` at each end; `partial` = the query span's own input and output only, nothing from the nodes, agents, tools and LLM calls inside it; `off` = no content at all. Metadata, token counts, statuses and error messages are sent in every mode. `true` / `false` still read as `full` / `off`. |
-| `PHOENIX_CONTENT_EDGE_CHARS` | `200` | Characters kept at each end of every text in `short` mode |
-| `PHOENIX_LLM_PROVIDER` | | `llm.provider` on LLM spans; must equal the provider in your Arize cost config. Empty = the `LLM_PROVIDER` name. |
-| `PHOENIX_LANGCHAIN_AUTO_INSTRUMENT` | `false` | LangChain auto-instrumentation; duplicates the app's own spans (LangGraph's run spans appear next to the `node.*` spans), so keep off |
-| `PHOENIX_TIKTOKEN_ESTIMATE` | `false` | Estimate missing token counts with tiktoken instead of ~4 characters per token (needs the vocabulary cached or downloadable) |
+| `ARIZE_ENABLED` | `true` | Send traces; if the collector or the packages are missing, the app runs without tracing |
+| `ARIZE_LOCAL_MODE` | `false` | `true`: local Phoenix at `ARIZE_OTLP_ENDPOINT` (checked for reachability at startup). `false`: deployed collector. |
+| `ARIZE_OTLP_ENDPOINT` | `http://127.0.0.1:6006/v1/traces` | Local collector |
+| `ARIZE_DEPLOYED_OTLP_ENDPOINT` | | Deployed / enterprise collector |
+| `ARIZE_SPACE_ID`, `ARIZE_API_KEY` | | Deployed mode authentication (sent as `space_id` and `api_key` headers) |
+| `ARIZE_PROJECT_NAME` | `rm-agent` | Project name in Phoenix / Arize |
+| `ARIZE_CAPTURE_MESSAGE_CONTENT` | `full` | How much content spans carry: `full` = prompts and replies on LLM spans, input and output on the query, node, agent and tool spans; `short` = the same, every text trimmed to `ARIZE_CONTENT_EDGE_CHARS` at each end; `partial` = the query span's own input and output only, nothing from the nodes, agents, tools and LLM calls inside it; `off` = no content at all. Metadata, token counts, statuses and error messages are sent in every mode. `true` / `false` still read as `full` / `off`. |
+| `ARIZE_CONTENT_EDGE_CHARS` | `200` | Characters kept at each end of every text in `short` mode |
+| `ARIZE_LLM_PROVIDER` | | `llm.provider` on LLM spans; must equal the provider in your Arize cost config. Empty = the `LLM_PROVIDER` name. |
+| `ARIZE_LANGCHAIN_AUTO_INSTRUMENT` | `false` | LangChain auto-instrumentation; duplicates the app's own spans (LangGraph's run spans appear next to the `node.*` spans), so keep off |
+| `ARIZE_TIKTOKEN_ESTIMATE` | `false` | Estimate missing token counts with tiktoken instead of ~4 characters per token (needs the vocabulary cached or downloadable) |
 
 Only the app's own spans are exported: the tracer provider is private, not the global OpenTelemetry one (section 7).
 
-Local trace viewer: `uv sync --extra phoenix`, then `phoenix serve`, set `PHOENIX_LOCAL_MODE=true` and open
+Local trace viewer: `uv sync --extra phoenix`, then `phoenix serve`, set `ARIZE_LOCAL_MODE=true` and open
 http://127.0.0.1:6006.
 
 ### 5.15 Reserved settings (no effect yet)
@@ -517,8 +521,13 @@ These are accepted, so existing env files keep working, but no code reads them y
 (The MCP integration does not use these; it is configured with
 `MCP_PORTFOLIO_SERVER_IDS` and `MCP_CLIENT_INTERACTION_SERVER_IDS`, see Integrations.)
 
+**Renamed: `PHOENIX_*` is now `ARIZE_*`.** Every tracing setting in section 5.14 was renamed; the old names are
+no longer read. Because the settings model ignores unknown keys, a `PHOENIX_*` variable still set in a deployed
+environment is silently dropped rather than reported, so rename them there as well or that environment falls back
+to the defaults. The Python package and the local viewer keep their own name (`--extra phoenix`, `phoenix serve`).
+
 Settings removed from `.env.example` but still accepted (ignored) so old env files keep working:
-`PHOENIX_SPACE_ID_HEADER`, `PHOENIX_API_KEY_HEADER`, `UNIQUE_AUTH_COMPANY_ID`, `UNIQUE_AUTH_USER_ID`,
+`ARIZE_SPACE_ID_HEADER`, `ARIZE_API_KEY_HEADER`, `UNIQUE_AUTH_COMPANY_ID`, `UNIQUE_AUTH_USER_ID`,
 `ADMIN_AGENT_TIMEOUT_SECONDS`, `DEFAULT_AGENT_TIMEOUT`, `MEMORY_STORAGE_PATH`, `LONG_TERM_MEMORY_PATH`,
 `MEMORY_DATABASE_URL_OVERRIDE`.
 
@@ -559,12 +568,12 @@ Print the diagram from the compiled graph with `render_graph_mermaid()` in `app/
 |---|---|
 | `orchestrator` | Phase-adaptive LLM decision: intent, entities, execution plan |
 | `direct_reply`, `safe_decline` | End the turn with the text the orchestrator wrote (greeting, polite decline) |
-| `ask_human` | Puts the question to the RM as a form card and waits inside the turn; back to the orchestrator with the answer, or ends the turn with the question as the reply when nobody answers |
+| `ask_human` | Puts the question to the RM as a form card and waits inside the turn; back to the orchestrator with the answer. Nobody answering is not a dead end: the card being dismissed, the wait running out, or the node hitting its own limit all carry the turn on with what is already known, so the RM gets an answer over the scope that was settled instead of only the question back |
 | `stage_dispatch` / `stage_join` | Run the plan stage by stage; steps in one stage run concurrently (LangGraph `Send`). Bookkeeping only, so they have no span in the trace. |
 | `portfolio_agent`, `client_interaction_agent` | ReAct agents: reason, call tools in parallel, observe, repeat (bounded) |
-| `admin_agent` | Asks the CLM assistant on Unique |
+| `admin_agent` | Asks the CLM assistant on Unique. Its answer is tidied where it arrives (`app/tools/admin_client.py`), so the padding, trailing spaces and repeated `---` rules it writes are gone before the answer is delivered or read as evidence — the same clean-up the final answer gets |
 | `reduce_outputs` | Renders tool output as evidence text, consolidates oversized outputs and numbers the sources |
-| `sufficiency_check` | One LLM judge: coverage, grounding, re-fetch instructions or a question for the RM |
+| `sufficiency_check` | One LLM judge: coverage, grounding, re-fetch instructions or a question for the RM. It is shown what each agent is for and which tools the agents that ran could call (`<agent_capabilities>`), so it can tell an agent that skipped a tool it had, which another round can fix, from data no agent has a tool for, which is a gap to report |
 | `final_agent` | Writes the structured markdown answer; only the sources it cites are returned |
 | `admin_direct` | Delivers the administrative agent's own answer as the turn's answer, with its sources numbered the usual way. No LLM call. Taken only when `ADMIN_DIRECT_ANSWER` is on, the plan was that agent alone, and its call returned an answer (`app/graph/direct_answer.py`); anything else keeps the route above |
 
@@ -608,7 +617,7 @@ Three places ask, all through the one entry point `ask(HitlRequest)` in `app/ser
 | Where | What it asks about |
 |---|---|
 | `ask_human` node | Anything the orchestrator or the sufficiency check marked `needs_clarification` |
-| `app/graph/nodes/orchestrator_node.py` | A client email address that is missing, or collides with a stored one |
+| `app/graph/nodes/orchestrator_node.py` | A client email address that is missing, or collides with a stored one. The collision card offers the addresses to choose between and no free-text box: nothing read the text an RM typed there, so the box could only lose what they wrote. An RM who means a third address dismisses the card and says so in a message, which is read normally |
 | `app/services/access_review.py` | Accounts a data source returned but refused, or refused outright |
 
 How it behaves:
@@ -895,8 +904,9 @@ framework auto-instrumentation are not exported.
   then `name#2`, `name#3` (parallel calls of one tool, an agent re-run on a replan), so Arize never merges them into
   one node with their latencies added up (group dashboards by `graph.node.name`, not `graph.node.id`, to keep one
   row per node). `app.graph.step` numbers them in start order, and `app.graph.stage` shows
-  which agents ran in parallel. Node and agent outputs are indented text, so long texts keep their line breaks. An
-  agent's input also shows the extra instruction of a repeated (re-fetch) attempt.
+  which agents ran in parallel. A node's output is indented JSON (`output.mime_type` `application/json`), which
+  reads as a structure rather than the YAML-like block it used to be; agent outputs stay indented text, so long
+  texts keep their line breaks. An agent's input also shows the extra instruction of a repeated (re-fetch) attempt.
 - Latency is never added up across parallel work. Every span's own duration is its wall-clock time, so the root
   is the turn, an agent span is that agent's run, and parallel agents or tool calls overlap instead of stacking.
   Tool spans carry the call's own latency (`app.tool.latency_ms`, retries included, waiting for a free parallel slot
@@ -906,7 +916,7 @@ framework auto-instrumentation are not exported.
 - Tool spans carry the keys the Arize AX tool view reads: `tool.name`, `tool.description`, `tool.json_schema` (the
   tool in the OpenAI tool format), `tool.id` (the model's tool-call id, which links the span to the LLM call that
   asked for it) and the arguments as `tool.parameters` and `input.value` (`input.mime_type` `application/json`).
-  The schema is recorded in every content mode; the arguments as `PHOENIX_CAPTURE_MESSAGE_CONTENT` allows.
+  The schema is recorded in every content mode; the arguments as `ARIZE_CAPTURE_MESSAGE_CONTENT` allows.
 - LLM spans carry model (`llm.model_name`, which Arize AX prices), provider (`llm.provider`), `llm.system`, the
   tools offered to the model (`llm.tools`, read by the tool-calling and trajectory evals), input/output messages
   with tool calls, `input.value` = the call's task (the first user message, which Arize AX evals read as the
@@ -915,6 +925,14 @@ framework auto-instrumentation are not exported.
   `finish_reason` / `finishReason`; never guessed), and token counts (estimated, flagged with
   `app.token_count.estimated`, when the provider returns none). Token totals on the root and map-reduce spans use
   `app.*` keys on purpose: Arize AX prices only LLM spans and would count `llm.token_count.*` on a parent twice.
+- Native streaming is reported by two attributes that answer different questions. `app.llm.native_stream` on the
+  LLM span says the stream produced a usable answer: it is set false both when the call raises and when Unique
+  returns without any text, because the normal call writes the answer in either case. `app.reply.native_stream`
+  on the root span says that answer was the one delivered, so a stream our citation checks rejected shows true
+  on the LLM span and false on the root. While the integration is being settled on the tenant, five
+  `[UNIQUE] native_stream_*` / `[FINAL] native_stream_*` log lines record what we sent, what came back and how
+  the `[sourceN]` markers resolved (`app/services/unique_streaming.py`); they carry field names only, never
+  content, and can be removed once the platform's return shape and marker mapping are confirmed.
 - Outputs that are JSON (a tool result, a structured LLM reply) have `output.mime_type` `application/json`.
 - A span holds up to 1024 attributes (`max_span_attributes`; the OpenTelemetry default is 128). Past the limit
   OpenTelemetry silently drops the oldest ones, such as `session.id`, the span kind and the model name, and a long
@@ -949,9 +967,9 @@ Logs (`LOG_FORMAT=json`) have a `log_stream` field: `operational` (`LOG_FILE`) a
 both with Filebeat/Logstash and route on `log_stream` to separate ELK indices with their own retention; restrict the
 audit index to the compliance role.
 
-Enterprise Arize AX: `PHOENIX_ENABLED=true`, `PHOENIX_LOCAL_MODE=false`, `PHOENIX_DEPLOYED_OTLP_ENDPOINT`,
-`PHOENIX_SPACE_ID`, `PHOENIX_API_KEY`. Then call `/agent/chat` or trigger the webhook and check for nested spans
-(query → nodes → agents → tools / LLM). Keep `PHOENIX_LANGCHAIN_AUTO_INSTRUMENT=false`: when on, LangGraph's own
+Enterprise Arize AX: `ARIZE_ENABLED=true`, `ARIZE_LOCAL_MODE=false`, `ARIZE_DEPLOYED_OTLP_ENDPOINT`,
+`ARIZE_SPACE_ID`, `ARIZE_API_KEY`. Then call `/agent/chat` or trigger the webhook and check for nested spans
+(query → nodes → agents → tools / LLM). Keep `ARIZE_LANGCHAIN_AUTO_INSTRUMENT=false`: when on, LangGraph's own
 run spans appear next to the app's node spans.
 
 ---
@@ -981,7 +999,7 @@ model.
 | Webhook returns `400 invalid_signature` | Forwarded/local events are unsigned: set `UNIQUE_WEBHOOK_VERIFY_SIGNATURE=false` |
 | Webhook returns `503 verification_unavailable` | Verification on but `UNIQUE_WEBHOOK_ENDPOINT_SECRET` empty |
 | Same question answered twice | Built-in listener and forwarder script both running, or several workers with `SSE_ENABLED=true` |
-| `phoenix_local_collector_unreachable` | `PHOENIX_LOCAL_MODE=true` but no local Phoenix running; start `phoenix serve` or set `PHOENIX_ENABLED=false` |
+| `phoenix_local_collector_unreachable` | `ARIZE_LOCAL_MODE=true` but no local Phoenix running; start `phoenix serve` or set `ARIZE_ENABLED=false` |
 | `uv run` fails with "Access is denied" removing dist-info | OneDrive file lock: close running Python processes and retry, or run `.venv\Scripts\python.exe main.py` |
 | No DB should be used | `POSTGRES_ENABLED=false` |
 

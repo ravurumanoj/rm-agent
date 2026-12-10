@@ -12,7 +12,7 @@ from app.components.llm_call_context import llm_call
 from app.constants import STEP_LABELS
 from app.graph.progress import progress_title
 from app.graph.step_text import STEP_REASON_FAILED, STEP_REASON_TIMED_OUT, failed_step_text
-from app.observability import Attr, SpanKind, SpanName, record_failure, record_output, start_span
+from app.observability import Attr, SpanKind, SpanName, json_text, record_failure, record_output, start_span
 from app.services.unique_cancellation import raise_if_cancelled
 from app.services.unique_chat import current_step_logger
 from app.services.unique_progress import current_progress
@@ -97,7 +97,7 @@ async def _run_within_limit(
     seconds = node_timeout_seconds(name)
     try:
         async with asyncio.timeout(seconds) as limit:
-            # Published so a node that waits on the RM can give its own limit that time back (excuse_wait).
+            # Published so a node that waits on the RM can hold its own limit open for that wait (excused_wait).
             limit_token = current_node_limit.set(limit)
             try:
                 return await fn(state)
@@ -167,7 +167,8 @@ def traced_node(
                         )
                     if node_span is not None:
                         record_output(
-                            node_span, {key: value for key, value in update.items() if key != "node_trace"}, readable=True
+                            node_span,
+                            json_text({key: value for key, value in update.items() if key != "node_trace"}),
                         )
                     return update
                 except Exception as exc:

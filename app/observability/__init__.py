@@ -77,6 +77,7 @@ from app.observability.setup import (
     shutdown_observability,
 )
 from app.observability.spans import (
+    json_text,
     mark_error,
     record_current_failure,
     record_current_retry,
@@ -122,6 +123,7 @@ __all__ = [
     "get_config",
     "get_correlation_id",
     "get_tracer",
+    "json_text",
     "mark_error",
     "new_correlation_id",
     "no_llm_spans",

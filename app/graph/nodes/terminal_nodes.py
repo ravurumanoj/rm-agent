@@ -4,8 +4,9 @@ All text comes from the orchestrator decision, which the LLM wrote for the curre
 
 ask_human is the odd one out: it used to end the turn on the question and wait for the next message to carry
 the answer. It now puts the question to the RM as a form card and waits inside the turn, so the answer comes
-back as structured data and the work carries straight on. It still ends the turn the old way whenever the card
-cannot be answered — nobody replies, the RM dismisses it, or the turn has already asked enough.
+back as structured data and the work carries straight on. A card nobody answers no longer stops the turn: the
+question's default is used when it has one, and without one the turn goes on with what it already knows. It
+ends the turn the old way only when it has already asked all the rounds it may.
 """
 
 from __future__ import annotations
@@ -101,16 +102,36 @@ def _partial_scope(entities: ExtractedEntities) -> ExtractedEntities:
     )
 
 
-@traced_node(NODE_ASK_HUMAN)
-async def ask_human_node(state: GraphState) -> dict[str, Any]:
-    """Put the orchestrator's question to the RM and, if it is answered, carry on in the same turn."""
-    question = tidy_markdown(state["decision"].clarification_question or "")
-    entities = state.get("entities") or ExtractedEntities()
-    pending = PendingClarification(
+def _pending(state: GraphState, question: str, entities: ExtractedEntities) -> PendingClarification:
+    """What the RM was asked and what was known when they were asked it, carried with the turn either way."""
+    return PendingClarification(
         original_query=state.get("resolved_query") or state.get("user_message", ""),
         question=question,
         entities=entities,
     )
+
+
+def _timed_out(state: GraphState, seconds: float) -> dict[str, Any]:
+    """The node ran past its own limit, which happens only when the card's wait could not be excused.
+
+    Carry on with what is known, exactly as an unanswered card does. Without a fallback this node has none, so
+    the turn would stop on the timeout reply (app/graph/nodes/common.py) — and a question nobody answered is
+    never a reason to end the turn.
+    """
+    question = tidy_markdown(state["decision"].clarification_question or "")
+    entities = state.get("entities") or ExtractedEntities()
+    logger.warning("[GRAPH] ask_human_timed_out limit_s=%.0f; continuing on what is known", seconds)
+    return _carry_on(
+        state, _pending(state, question, entities), HitlAnswer(question=question), _partial_scope(entities)
+    )
+
+
+@traced_node(NODE_ASK_HUMAN, on_timeout=_timed_out)
+async def ask_human_node(state: GraphState) -> dict[str, Any]:
+    """Put the orchestrator's question to the RM and, if it is answered, carry on in the same turn."""
+    question = tidy_markdown(state["decision"].clarification_question or "")
+    entities = state.get("entities") or ExtractedEntities()
+    pending = _pending(state, question, entities)
     rounds = state.get("hitl_rounds", 0)
     logger.info(
         "[GRAPH] ask_human phase=%s round=%s known_portfolio_ids=%s expected_count=%s question=%s",
@@ -126,13 +147,12 @@ async def ask_human_node(state: GraphState) -> dict[str, Any]:
     if answer.answered:
         return _carry_on(state, pending, answer, entities)
 
-    # Nobody answered. Carry on with the portfolios already named rather than losing the turn; the final
-    # answer says what it could not cover. With nothing named there is nothing to carry on with, so the
-    # question becomes the reply and the RM answers it whenever they come back.
-    if entities.portfolio_ids:
-        logger.info("[GRAPH] ask_human_unanswered source=%s; continuing on %s portfolio(s)",
-                    answer.source, len(entities.portfolio_ids))
-        return _carry_on(state, pending, answer, _partial_scope(entities))
-
-    logger.info("[GRAPH] ask_human_unanswered source=%s; nothing to continue on, ending the turn", answer.source)
-    return _end_turn(question, pending, answer)
+    # Nobody answered, or the card was dismissed. Carry on with whatever is already known rather than losing
+    # the turn: the orchestrator is told the question went unanswered, builds the best plan it can from what is
+    # in hand, and the final answer says what it could not cover. An unanswered question is never a reason to
+    # stop — the round guard above is what ends a turn that has asked all it may.
+    logger.info(
+        "[GRAPH] ask_human_unanswered source=%s; continuing on what is known (%s portfolio id(s))",
+        answer.source, len(entities.portfolio_ids),
+    )
+    return _carry_on(state, pending, answer, _partial_scope(entities))

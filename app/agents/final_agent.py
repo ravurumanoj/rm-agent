@@ -62,6 +62,28 @@ def _markers_from_rendered(
     return _SUP_RE.sub(lambda m: marker_by_sequence.get(m.group(1), ""), rendered)
 
 
+def _mapping_evidence(
+    streamed: NativeStreamResult, references: list[dict[str, Any]], text: str
+) -> str:
+    """Both sides of the [sourceN] mapping in one line, for a log that settles how Unique resolved our markers.
+
+    The published reference does not say whether [sourceN] resolves by position in searchContext or by an entry's
+    sequenceNumber. resolved_markers answers it: each of Unique's references is taken back through its sourceId to
+    the source we sent, so the marker it stands for is named. When resolved_markers does not match cited_markers,
+    the mapping in build_search_context is wrong and the citations would point at the wrong documents.
+    """
+    marker_by_source = {str(ref.get("content_id") or ""): str(ref.get("marker") or "") for ref in references}
+    resolved = [
+        (str(ref.get("sequenceNumber")), marker_by_source.get(str(ref.get("sourceId") or "")) or "UNMATCHED")
+        for ref in streamed.references[:10]
+    ]
+    return (
+        f"cited_markers={sorted({m.lower() for m in _MARKER_RE.findall(text)})} "
+        f"rendered_sups={_SUP_RE.findall(streamed.rendered_text)[:10]} resolved_markers={resolved} "
+        f"original_chars={len(streamed.original_text)} rendered_chars={len(streamed.rendered_text)}"
+    )
+
+
 def strip_unknown_markers(text: str, references: list[dict[str, Any]]) -> str:
     """Remove [sourceN] markers the model invented, then tidy the spacing it wrote or the removal left behind.
 
@@ -203,9 +225,14 @@ class FinalAgent(BaseAgent):
         if invented or not rendered_ok or not streamed.rendered_text.strip():
             logger.warning(
                 "[FINAL] native_stream_replaced invented_markers=%s cited=%s unique_references=%s; delivering our own "
-                "rendering over the streamed text", invented, len(cited), len(streamed.references),
+                "rendering over the streamed text | %s",
+                invented, len(cited), len(streamed.references), _mapping_evidence(streamed, references, text),
             )
             return text, None
+        # DIAGNOSTIC (scenario B). Logged on the kept path too: today's check only asks that some <sup> and some
+        # reference exist, never that they point at the sources the model cited, so an answer can be accepted
+        # with its citations mapped to the wrong documents. resolved_markers is where that would show.
+        logger.info("[FINAL] native_stream_accepted %s", _mapping_evidence(streamed, references, text))
         return text, {"rendered_text": streamed.rendered_text, "references": streamed.references}
 
     async def _add_citations(self, messages: list, text: str, references: list[dict[str, Any]]) -> str:

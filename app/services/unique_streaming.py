@@ -127,6 +127,15 @@ def build_search_context(references: Iterable[dict[str, Any]]) -> list[dict[str,
         if ref.get("snippet"):
             entry["description"] = str(ref["snippet"])
         context[number] = entry
+    # DIAGNOSTIC (scenario B - the marker mapping). Our half: which id sits at which position, and the field
+    # names of one entry. Read with native_stream_parsed: if the sourceId Unique returns for <sup>1</sup> is the
+    # id logged here at position 1, it maps by position; if it is the id at the position one lower, it maps by
+    # sequenceNumber (which we do not send) and build_search_context's assumption is wrong.
+    logger.info(
+        "[UNIQUE] native_stream_context_sent entries=%s position_to_id=%s entry_fields=%s",
+        len(context), [(index, str(entry.get("id") or "")) for index, entry in enumerate(context)][:10],
+        sorted(context[max(by_number)]),
+    )
     return context
 
 
@@ -301,6 +310,31 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _describe_payload(payload: Any, data: Any) -> str:
+    """The shape of what the SDK returned, in one line: field NAMES only, never their values.
+
+    This is the one question the published reference does not answer - whether `chat_stream_completion` returns
+    `{"message": {...}}` or the message itself - and the one a single live run settles for good. Values are left
+    out on purpose: the answer text and the RM's data must never reach a diagnostic log.
+    """
+    if not isinstance(data, dict):
+        return f"type={type(payload).__name__} shape=not_a_dict as={type(data).__name__}"
+    message = data.get("message")
+    nested = isinstance(message, dict)
+    fields = sorted(message) if nested else sorted(data)
+    return (
+        f"type={type(payload).__name__} shape={'envelope' if nested else 'bare_or_unknown'} "
+        f"top_keys={sorted(data)} message_keys={fields} "
+        f"has_text={'text' in fields} has_originalText={'originalText' in fields} "
+        f"has_references={'references' in fields} has_usage={'usage' in data}"
+    )
+
+
+def _describe_references(references: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """Unique's returned references as (sequenceNumber, sourceId) pairs: the half of the marker mapping it owns."""
+    return [(str(ref.get("sequenceNumber")), str(ref.get("sourceId") or "")) for ref in references[:10]]
+
+
 def _parse_stream_result(payload: Any) -> NativeStreamResult:
     """Read `Integrated.StreamCompletionResult` ({message, toolCalls, usage}) into a NativeStreamResult.
 
@@ -309,6 +343,9 @@ def _parse_stream_result(payload: Any) -> NativeStreamResult:
     the text then stands in for it and the caller treats the markers as unreadable.
     """
     data = _plain(payload) if payload is not None else {}
+    # DIAGNOSTIC (scenario A - the return shape). Remove once the live shape is known and _parse_stream_result
+    # reads it directly: until then this line is the only record of what the SDK actually hands back.
+    logger.info("[UNIQUE] native_stream_payload %s", _describe_payload(payload, data))
     if isinstance(data, str):
         return NativeStreamResult(original_text=data, rendered_text=data)
     message = data.get("message") if isinstance(data, dict) else None
@@ -318,6 +355,14 @@ def _parse_stream_result(payload: Any) -> NativeStreamResult:
     references = [ref for ref in (message.get("references") or []) if isinstance(ref, dict)]
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
     stopped = bool(data.get("stoppedByUser") or data.get("stopped_by_user") or message.get("stoppedByUser"))
+    # DIAGNOSTIC (scenarios A + B). original_chars=0 with rendered_chars>0 means the platform sends no
+    # originalText; both 0 means the shape above was read wrong. The pairs are Unique's half of the marker
+    # mapping: compare their sourceIds with the ids logged by native_stream_context_sent.
+    logger.info(
+        "[UNIQUE] native_stream_parsed original_chars=%s rendered_chars=%s sups_rendered=%s "
+        "unique_refs_seq_and_source=%s stopped_by_user=%s",
+        len(original), len(rendered), rendered.count("<sup>"), _describe_references(references), stopped,
+    )
     return NativeStreamResult(
         original_text=original, rendered_text=rendered, references=references, usage=usage, stopped_by_user=stopped
     )
@@ -390,6 +435,13 @@ async def stream_final_answer(
     if timeout_ms is not None:
         payload["timeout"] = timeout_ms  # milliseconds, per the Unique reference
 
+    # DIAGNOSTIC. The keys we send, against the published reference: it documents neither `assistantId` (we send
+    # it) nor `title` / `description` inside searchContext (we send those too), and does not say whether unknown
+    # keys are rejected. If the call fails right after this line, these are the first things to drop.
+    logger.info(
+        "[UNIQUE] native_stream_request keys=%s search_context_entries=%s timeout_ms=%s model=%s",
+        sorted(payload), len(search_context or []), timeout_ms, model or "(space default)",
+    )
     result = _parse_stream_result(await _call_integrated("chat_stream_completion", payload))
     logger.info(
         "[UNIQUE] native_stream_completed chat_id=%s model=%s sources=%s original_chars=%s rendered_chars=%s "

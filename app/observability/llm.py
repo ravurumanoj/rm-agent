@@ -137,6 +137,18 @@ def estimate_token_usage(messages: Sequence[Any], output: str) -> dict[str, int]
     return {"prompt": prompt, "completion": completion, "total": prompt + completion}
 
 
+def llm_system(model: str) -> str | None:
+    """What llm.system records, which is what Arize AX reads to place a model.
+
+    infer_llm_system_from_model_name recognises only the hosted families it ships with, and only at the START of
+    the name, so an on-prem deployment name is left without a system and the model shows as unrecognised. Fall
+    back to the model name itself: on-prem that deployment is the system, so it is the honest value and nothing
+    about it has to be guessed or kept in step with a provider list.
+    """
+    inferred = infer_llm_system_from_model_name(model)
+    return inferred.value if inferred is not None else (model or "").strip().lower() or None
+
+
 @contextmanager
 def start_llm_span(
     *,
@@ -159,7 +171,7 @@ def start_llm_span(
     caller = caller or "call"
     llm_attributes = get_llm_attributes(
         provider=get_config().llm_provider_label or provider,
-        system=infer_llm_system_from_model_name(model),
+        system=llm_system(model),
         model_name=model,
         invocation_parameters={"model": model, **(invocation_parameters or {})},
         input_messages=content_value(to_openinference_messages(messages)) if capture_content() and not quiet else None,

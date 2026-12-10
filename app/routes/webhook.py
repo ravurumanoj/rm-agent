@@ -366,7 +366,7 @@ async def _answer_event(
         try:
             # The turn limit covers the work, history load included, until the answer is ready.
             async with asyncio.timeout(_graph_budget()) as turn_limit:
-                # Published so a node that waits on the RM can give the limit that time back (excuse_wait).
+                # Published so a node that waits on the RM can hold the limit open for that wait (excused_wait).
                 limit_token = current_turn_limit.set(turn_limit)
                 try:
                     # An empty block when unavailable: run_turn then falls back to the in-process history.

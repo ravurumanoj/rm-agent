@@ -78,3 +78,9 @@ class AgentResult(BaseModel):
         default_factory=list,
         description="Questions this agent put to the RM while it ran, and what was decided.",
     )
+    # What the agent could have called, not what it did (tool_calls holds that). The sufficiency check needs both
+    # to tell "had the tool and skipped it" from "no tool covers this": only the first is worth another round.
+    available_tools: list[str] = Field(
+        default_factory=list,
+        description="Names of the tools this agent was able to call on this run.",
+    )

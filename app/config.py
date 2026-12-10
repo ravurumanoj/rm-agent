@@ -92,28 +92,28 @@ class Settings(BaseSettings):
     AUDIT_ENABLED: bool = True
     AUDIT_LOG_FILE: str = "logs/app.log"
 
-    # Arize Phoenix observability
-    PHOENIX_ENABLED: bool = True
-    PHOENIX_PROJECT_NAME: str = "rm-agent"
-    PHOENIX_LOCAL_MODE: bool = False
-    PHOENIX_OTLP_ENDPOINT: str = "http://127.0.0.1:6006/v1/traces"
-    PHOENIX_DEPLOYED_OTLP_ENDPOINT: str = "https://arize-ax-poc-31f30057.data.cloud.net.intra/v1/traces"
-    PHOENIX_SPACE_ID: str = "U3BhY2U6MzA6MW1ndw=="
-    PHOENIX_API_KEY: str = ""
+    # Arize AX observability (ARIZE_LOCAL_MODE sends the same traces to a local Phoenix collector instead)
+    ARIZE_ENABLED: bool = True
+    ARIZE_PROJECT_NAME: str = "rm-agent"
+    ARIZE_LOCAL_MODE: bool = False
+    ARIZE_OTLP_ENDPOINT: str = "http://127.0.0.1:6006/v1/traces"
+    ARIZE_DEPLOYED_OTLP_ENDPOINT: str = "https://arize-ax-poc-31f30057.data.cloud.net.intra/v1/traces"
+    ARIZE_SPACE_ID: str = "U3BhY2U6MzA6MW1ndw=="
+    ARIZE_API_KEY: str = ""
     # What spans send to Arize: "full" prompts, inputs, outputs and tool arguments; "short" the same, trimmed to
-    # PHOENIX_CONTENT_EDGE_CHARS at each end; "partial" the query's own input and output only, nothing from the
+    # ARIZE_CONTENT_EDGE_CHARS at each end; "partial" the query's own input and output only, nothing from the
     # nodes, agents, tools and LLM calls inside it; "off" none of them. Attributes, token counts, statuses and
     # failure messages are always sent. "true"/"false" still read as full/off.
-    PHOENIX_CAPTURE_MESSAGE_CONTENT: str = "full"
-    PHOENIX_CONTENT_EDGE_CHARS: int = 200
+    ARIZE_CAPTURE_MESSAGE_CONTENT: str = "full"
+    ARIZE_CONTENT_EDGE_CHARS: int = 200
     # llm.provider on LLM spans. Arize matches cost configs on llm.model_name (+ this value when the config sets a
     # provider), so it must equal the provider entered in the custom model config. Empty: the LLM_PROVIDER name.
-    PHOENIX_LLM_PROVIDER: str = ""
+    ARIZE_LLM_PROVIDER: str = ""
     # LangChain auto-instrumentation duplicates the spans this app already writes for every node and LLM call.
-    PHOENIX_LANGCHAIN_AUTO_INSTRUMENT: bool = False
+    ARIZE_LANGCHAIN_AUTO_INSTRUMENT: bool = False
     # When the provider returns no token usage, counts are estimated for cost tracking: about 4 characters per
     # token by default, or tiktoken when enabled (its vocabulary must be cached or downloadable).
-    PHOENIX_TIKTOKEN_ESTIMATE: bool = False
+    ARIZE_TIKTOKEN_ESTIMATE: bool = False
 
     # Comma-separated models each provider serves (besides UNIQUE_MODEL_NAME / LLMAAS_MODEL); a model may be in both.
     UNIQUE_MODELS: str = "mistral-medium-3-5-0, gemma-4-31b-it"
@@ -127,7 +127,7 @@ class Settings(BaseSettings):
     UNIQUE_STEPS_ENABLED: bool = True
     UNIQUE_PROGRESS_ENABLED: bool = True
     UNIQUE_STREAM_REPLY: bool = True
-    UNIQUE_STREAM_CHUNK_WORDS: int = 40
+    UNIQUE_STREAM_CHUNK_WORDS: int = 400
     # Real streaming of the final answer by Unique (Integrated.chat_stream_completion) when the answer's model is
     # served by Unique; LLMaaS / fallback models keep the UNIQUE_STREAM_REPLY replay above.
     UNIQUE_NATIVE_STREAMING: bool = True
@@ -190,6 +190,21 @@ class Settings(BaseSettings):
         "direct_reply": 60.0,
         "safe_decline": 60.0,
         "ask_human": 60.0,
+    }
+    # Model each node runs on, keyed exactly like NODE_TIMEOUT_OVERRIDES. A node left out, or set to "", runs on
+    # the usual chain (the model the RM picked for the turn, else LLM_FALLBACK_MODELS). A node with a model runs
+    # that one first and keeps the rest of the chain behind it, so a model that fails still falls back. The model
+    # need not appear in UNIQUE_MODELS / LLMAAS_MODELS: one that does not is served by LLM_PROVIDER. Only nodes
+    # that call a model are listed; admin_agent is left out because it asks the CLM assistant, not a model here.
+    # Set in .env, it replaces this whole dict (JSON), e.g. NODE_MODEL_OVERRIDES={"final_agent": "gemma-4-31b-it"}.
+    NODE_MODEL_OVERRIDES: dict[str, str] = {
+        "orchestrator": "mistral-medium-3-5-0",
+        "portfolio_agent": "mistral-medium-3-5-0",
+        "client_interaction_agent": "mistral-medium-3-5-0",
+        "reduce_outputs": "mistral-medium-3-5-0",
+        "sufficiency_check": "mistral-medium-3-5-0",
+        "final_draft": "mistral-medium-3-5-0",
+        "final_agent": "mistral-medium-3-5-0",
     }
 
     # Agent loop
@@ -259,26 +274,26 @@ class Settings(BaseSettings):
         ]
 
     @property
-    def PHOENIX_EFFECTIVE_OTLP_ENDPOINT(self) -> str:
+    def ARIZE_EFFECTIVE_OTLP_ENDPOINT(self) -> str:
         """Resolve the OTLP endpoint based on local/deployed mode."""
-        if self.PHOENIX_LOCAL_MODE:
-            return self.PHOENIX_OTLP_ENDPOINT
+        if self.ARIZE_LOCAL_MODE:
+            return self.ARIZE_OTLP_ENDPOINT
         return (
-            self.PHOENIX_DEPLOYED_OTLP_ENDPOINT
-            or self.PHOENIX_OTLP_ENDPOINT
+            self.ARIZE_DEPLOYED_OTLP_ENDPOINT
+            or self.ARIZE_OTLP_ENDPOINT
         )
 
     @property
-    def PHOENIX_EFFECTIVE_OTLP_HEADERS(self) -> dict[str, str]:
-        """Resolve OTLP headers for Phoenix exporter based on mode."""
-        if self.PHOENIX_LOCAL_MODE:
+    def ARIZE_EFFECTIVE_OTLP_HEADERS(self) -> dict[str, str]:
+        """Resolve OTLP headers for the trace exporter based on mode."""
+        if self.ARIZE_LOCAL_MODE:
             return {}
 
         headers: dict[str, str] = {}
-        if self.PHOENIX_SPACE_ID.strip():
-            headers["space_id"] = self.PHOENIX_SPACE_ID.strip()
-        if self.PHOENIX_API_KEY.strip():
-            headers["api_key"] = self.PHOENIX_API_KEY.strip()
+        if self.ARIZE_SPACE_ID.strip():
+            headers["space_id"] = self.ARIZE_SPACE_ID.strip()
+        if self.ARIZE_API_KEY.strip():
+            headers["api_key"] = self.ARIZE_API_KEY.strip()
         return headers
 
     REQUIRED_UNIQUE_KEYS: ClassVar[tuple[str, ...]] = (
@@ -317,26 +332,26 @@ class Settings(BaseSettings):
         """
         missing_provider = self.missing_llm_settings()
 
-        missing_phoenix: list[str] = []
-        if self.PHOENIX_ENABLED:
-            if not self.PHOENIX_EFFECTIVE_OTLP_ENDPOINT.strip():
-                if self.PHOENIX_LOCAL_MODE:
-                    missing_phoenix.append("PHOENIX_OTLP_ENDPOINT")
+        missing_arize: list[str] = []
+        if self.ARIZE_ENABLED:
+            if not self.ARIZE_EFFECTIVE_OTLP_ENDPOINT.strip():
+                if self.ARIZE_LOCAL_MODE:
+                    missing_arize.append("ARIZE_OTLP_ENDPOINT")
                 else:
-                    missing_phoenix.append(
-                        "PHOENIX_DEPLOYED_OTLP_ENDPOINT "
-                        "(or PHOENIX_OTLP_ENDPOINT)"
+                    missing_arize.append(
+                        "ARIZE_DEPLOYED_OTLP_ENDPOINT "
+                        "(or ARIZE_OTLP_ENDPOINT)"
                     )
 
-            if not self.PHOENIX_LOCAL_MODE:
-                if not self.PHOENIX_SPACE_ID.strip():
-                    missing_phoenix.append("PHOENIX_SPACE_ID")
-                if not self.PHOENIX_API_KEY.strip():
-                    missing_phoenix.append("PHOENIX_API_KEY")
+            if not self.ARIZE_LOCAL_MODE:
+                if not self.ARIZE_SPACE_ID.strip():
+                    missing_arize.append("ARIZE_SPACE_ID")
+                if not self.ARIZE_API_KEY.strip():
+                    missing_arize.append("ARIZE_API_KEY")
 
         return {
             "provider": missing_provider,
-            "phoenix": missing_phoenix,
+            "arize": missing_arize,
         }
 
 
