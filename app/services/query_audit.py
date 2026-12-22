@@ -1,5 +1,10 @@
 """Builds and writes the compliance audit record of one turn (table query_audit).
 
+AUDIT-DISABLED: nothing imports this module at present. Its two call sites in app/graph/runner.py are commented
+out, and it reaches `QueryAudit` (commented out in app/db/models.py) via app/services/audit_store.py, so
+importing it would raise ImportError. Left intact so re-enabling is only the three AUDIT-DISABLED blocks named
+in app/db/models.py. Do not import it until then.
+
 Two things it deliberately does not hold: what the RM asked and what the assistant replied. It stores the ids of
 those messages instead, so the text stays in Unique and this table stays safe to keep for a year.
 

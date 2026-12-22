@@ -22,9 +22,11 @@ from typing import Any
 from app.components.react.models import SourceItem, ToolOutput
 from app.constants import ACCESS_VALIDATION_KEY, CITATION_FIELDS
 from app.services.call_descriptor import describe_call, format_card, format_title
+from app.utils.logger import logger
 
 _TEMPLATE_FIELD = re.compile(r"\{([A-Za-z0-9_.]+)\}")
 _EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]")
+_UUID = re.compile(r"^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$", re.IGNORECASE)
 _URL_FIELDS = ("webLink", "web_link", "url", "link")
 _SNIPPET_CHARS = 300
 
@@ -88,6 +90,16 @@ def _digest(value: Any) -> str:
     return hashlib.sha1(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:10]
 
 
+def _is_uuid(value: Any) -> bool:
+    return isinstance(value, str) and bool(_UUID.match(value.strip()))
+
+
+def _without_uuids(arguments: dict[str, Any]) -> dict[str, Any]:
+    """The arguments that identify a call for its reference: a UUID value (a correlation or request id) changes from
+    call to call and says nothing about the data, so with it the same call would show up as a second reference."""
+    return {key: value for key, value in arguments.items() if not _is_uuid(value)}
+
+
 def _url(record: Any) -> str:
     """The record's own link, when it has one (http/https only)."""
     if not isinstance(record, dict):
@@ -128,10 +140,12 @@ def to_tool_output(
     if data is None or not (list_path or mapping.get("titlePath") or mapping.get("titleTemplate")):
         # No mapping for this tool (or plain text): one source for the whole result, describing the call. The
         # result is kept as the preview only when the call itself filled no field at all.
+        source_id = f"{tool_name}:{_digest(_without_uuids(arguments))}"
+        logger.debug("[CITATION] tool_source tool=%s source_id=%s title=%s", tool_name, source_id, title)
         return ToolOutput(
             content=text,
             access_validation=access,
-            sources=[SourceItem(source_id=f"{tool_name}:{_digest(arguments)}", title=title, uri="",
+            sources=[SourceItem(source_id=source_id, title=title, uri="",
                                 snippet=format_card(descriptor, fallback=text[:_SNIPPET_CHARS]),
                                 source=connector)],
         )
@@ -151,13 +165,15 @@ def to_tool_output(
         if not isinstance(snippet, str) or not snippet.strip():
             snippet = json.dumps(record, ensure_ascii=False, default=str)
         record_id = record.get("id") if isinstance(record, dict) else None
+        record_id = None if _is_uuid(record_id) else record_id  # a UUID id is often new on every response
         sources.append(
             SourceItem(
-                source_id=f"{tool_name}:{record_id or _digest([arguments, record])}",
+                source_id=f"{tool_name}:{record_id or _digest([_without_uuids(arguments), record_title, _url(record)])}",
                 title=record_title,
                 uri=_url(record),
                 snippet=snippet.strip()[:_SNIPPET_CHARS],
                 source=connector,
             )
         )
+    logger.debug("[CITATION] tool_sources tool=%s sources=%s", tool_name, [(s.source_id, s.title) for s in sources])
     return ToolOutput(content=text, sources=sources, access_validation=access)

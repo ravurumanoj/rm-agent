@@ -16,10 +16,11 @@ AGENT_PURPOSES = {
 Answers questions about specific portfolios, for each portfolio ID or aggregated across them when asked.
   Covers: performance (YTD or selected-period return, value movement); top contributors and detractors; recent \
 activity summary for a reference date; transactions (buys, sells, income events, cash movements); income \
-(dividends, coupons, interest); asset and geographic allocation and their changes; currency/FX impact; \
-concentration by asset, sector, geography, currency and instrument.
+(dividends, coupons, interest); asset and geographic allocation and their changes; concentration by asset, \
+sector, geography, currency and instrument.
   Needs: at least one portfolio ID.
-  Never: investment recommendations, trade instructions, suitability conclusions or rebalancing advice.""",
+  Never: currency or FX impact analysis (how exchange-rate moves affected value or return); investment \
+recommendations, trade instructions, suitability conclusions or rebalancing advice.""",
     AGENT_CLIENT_INTERACTION: """\
 Answers questions about the RM's interactions with a client, from phone meeting records, call transcripts and \
 emails.
@@ -54,7 +55,8 @@ status, owner and risk rating, file a contact report, upload a form, and who may
 writes in shorthand, names a system, product, form, team or term you do not recognise, describes a problem \
 instead of naming a document, or asks something vague or in one or two words ("cube?", "acc closing", "raised a \
 ticket, no reply"). An unfamiliar term is a reason to search the documents, never a reason to decline or to ask \
-the RM what they mean.
+the RM what they mean. A short follow-up to a portfolio or client question earlier in the conversation is \
+not one of these: it stays with that topic.
   A question about what the documents require, permit or restrict for a described client, entity, market or \
 role - "can we onboard ...", "is X allowed", "is an exemption or an exceptional approval available", "who can \
 endorse" - is a policy lookup, not a compliance decision: plan it here.

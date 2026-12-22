@@ -71,9 +71,11 @@ class UniqueAILLM:
             or ""
         ).strip()
         if not company_id or not user_id:
+            # "Missing required" is what makes this non-retryable: app/components/resilience.py matches that
+            # wording, so the call fails once instead of being retried down the whole fallback chain.
             raise RuntimeError(
-                "Unique AI requires company/user identity. Set UNIQUE_COMPANY_ID and "
-                "UNIQUE_USER_ID, send userId/companyId with the event, or pass company_id/user_id per call."
+                "Missing required Unique identity (company_id, user_id). Send userId/companyId with the "
+                "event, set UNIQUE_COMPANY_ID and UNIQUE_USER_ID, or pass company_id/user_id per call."
             )
         return company_id, user_id
 
@@ -355,11 +357,19 @@ class UniqueAILLM:
     async def ainvoke(self, messages: list[BaseMessage], **kwargs) -> AIMessage:
         # No span of its own: the router already opened the LLM span for this call (one span per call, no
         # duplicates in Arize). Provider details are added to that span; output and tokens are recorded by it.
+        # Identity is resolved here, on the event loop, where the turn's context var is in scope, and travels
+        # into the pool as plain arguments. The pool copies the context too, so this is belt and braces: it
+        # keeps the call working whichever thread ends up running it.
+        company_id, user_id = self._resolve_identity(**kwargs)
         try:
             # Its own pool, not asyncio's default executor: the SDK call blocks a thread for its whole duration,
             # and on the shared pool a few parallel calls (map-reduce fans out by design) take every worker and
             # hold up the database writes, the tool calls and the Stop poll behind them (app/utils/blocking.py).
-            result = await _LLM_POOL.run(self._invoke_sync_unique_sdk, messages, **kwargs)
+            # kwargs itself is left alone: it is handed to the OpenAI-compatible fallback below, which would
+            # reject the two identity keys.
+            result = await _LLM_POOL.run(
+                self._invoke_sync_unique_sdk, messages, **{**kwargs, "company_id": company_id, "user_id": user_id}
+            )
         except RuntimeError as exc:
             if "unique-sdk" not in str(exc):
                 raise

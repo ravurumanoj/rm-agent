@@ -49,9 +49,10 @@ class UniqueChatContext:
         user_id = (self.user_id or settings.UNIQUE_USER_ID or "").strip()
         company_id = (self.company_id or settings.UNIQUE_COMPANY_ID or "").strip()
         if not user_id or not company_id:
+            # "Missing required" keeps this non-retryable in app/components/resilience.py.
             raise RuntimeError(
-                "Unique AI requires company/user identity. Set UNIQUE_COMPANY_ID and UNIQUE_USER_ID, "
-                "or send userId/companyId with the event."
+                "Missing required Unique identity (user_id, company_id). Send userId/companyId with the "
+                "event, or set UNIQUE_COMPANY_ID and UNIQUE_USER_ID."
             )
         return {"user_id": user_id, "company_id": company_id}
 

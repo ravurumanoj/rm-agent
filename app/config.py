@@ -89,8 +89,8 @@ class Settings(BaseSettings):
     LOG_PAYLOAD_EDGE_CHARS: int = 200
 
     # Compliance audit stream (one record per query); separate file/index with stricter retention and access.
-    AUDIT_ENABLED: bool = True
-    AUDIT_LOG_FILE: str = "logs/app.log"
+    AUDIT_ENABLED: bool = False
+    AUDIT_LOG_FILE: str = ""
 
     # Arize AX observability (ARIZE_LOCAL_MODE sends the same traces to a local Phoenix collector instead)
     ARIZE_ENABLED: bool = True
@@ -244,6 +244,10 @@ class Settings(BaseSettings):
     # If none of them is enabled for the chat, the agent skips its lookup and the RM is asked to connect it.
     MCP_PORTFOLIO_SERVER_IDS: str = "aaa-mcp-server-id"
     MCP_CLIENT_INTERACTION_SERVER_IDS: str = "outlook-mcp-server-id,fano-mcp-server-id"
+    # OR: a tool whose payload entry carries "agent": <this value> (next to the tool's name) belongs to the agent
+    # too, whatever its server id, so a re-created server is still found.
+    MCP_PORTFOLIO_AGENT_TAG: str = "portfolio"
+    MCP_CLIENT_INTERACTION_AGENT_TAG: str = "client_interaction"
 
     # Map-reduce of large data (app/components/map_reduce): at the agent level for tool results, and over the
     # merged evidence of all agents. Token figures are estimates (MAP_REDUCE_CHARS_PER_TOKEN).

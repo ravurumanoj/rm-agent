@@ -36,6 +36,7 @@ from app.observability import (
     setup_observability,
 )
 from app.observability import shutdown_observability as _shutdown_observability
+from app.services.citations import readable_answer
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 _CITATION_MARKER = re.compile(r"\[source\d+\]|<sup>\s*\d+\s*</sup>", re.IGNORECASE)
@@ -243,7 +244,8 @@ def record_query_outcome(final_state: dict[str, Any], span: Span | None = None) 
     span = span or trace.get_current_span()
     signals = query_signals(final_state)
     set_attributes(span, signals)
-    record_output(span, final_state.get("final_output", ""))
+    # The reply as the RM reads it: numbered citations with their titles and links, not bare [sourceN] markers.
+    record_output(span, readable_answer(final_state.get("final_output", ""), final_state.get("citations")))
     return signals
 
 

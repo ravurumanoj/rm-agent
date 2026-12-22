@@ -28,6 +28,7 @@ from app.components.react.models import (
 )
 from app.components.react.tool_executor import execute_tool_calls
 from app.components.text_preview import preview
+from app.components.react.tool_executor import _signature
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ class ReActRunner:
         messages: list[BaseMessage] = [SystemMessage(content=self._system_prompt), HumanMessage(content=user_prompt)]
         outcome = ReActOutcome(terminated_reason=TERMINATED_MAX_ITERATIONS)
         seen: set[str] = set()
+        failed: set[str] = set()
         log.debug("[REACT] start tools=%s max_iterations=%s", sorted(self._tool_map), self._config.max_iterations)
 
         for iteration in range(1, max(1, self._config.max_iterations) + 1):
@@ -73,8 +75,15 @@ class ReActRunner:
             messages.append(ai)
             tools_started = time.perf_counter()
             executed = await execute_tool_calls(
-                calls, self._tool_map, iteration=iteration, seen_signatures=seen, config=self._config
+                calls, self._tool_map, iteration=iteration, seen_signatures=seen, failed_signatures=failed, config=self._config
             )
+            # Update failed_signatures with any new failures
+            for item in executed:
+                if item.record is not None and item.record.error:
+                    signature = _signature(item.record.tool_name, item.record.arguments)
+                    failed.add(signature)
+                elif item.record is not None:  # a retry that worked: later identical calls are duplicates again
+                    failed.discard(_signature(item.record.tool_name, item.record.arguments))
             outcome.tool_latency_ms += int((time.perf_counter() - tools_started) * 1000)
             if self._config.on_tool_results is not None:
                 # Before any condensing, so the hook still sees what the source actually returned.

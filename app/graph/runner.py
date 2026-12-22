@@ -37,7 +37,8 @@ from app.graph.state import GraphState
 from app.schemas.evaluation import EvaluationContext
 from app.schemas.internal import TurnResult
 from app.schemas.orchestrator import PendingClarification
-from app.services import checkpoint_store, query_audit
+# AUDIT-DISABLED: query_audit dropped from this import along with the two write calls below.
+from app.services import checkpoint_store  # , query_audit
 from app.services.checkpointer import in_memory_checkpointer
 from app.services.evaluation import create_default_evaluation_manager
 from app.services.unique_cancellation import TurnCancelledError
@@ -489,17 +490,18 @@ async def run_turn(
             # retention sweep. A turn whose process is killed never reaches here at all, and one whose process
             # is shut down gracefully has cleared run_id above; both stay resumable.
             await _close_run(run_id, last_state, status)
-            if audited:
-                # Written on every ending, not just the good one: a turn blocked as unsafe, stopped or broken is
-                # exactly what an audit trail exists to show.
-                await query_audit.write(
-                    final_state=last_state,
-                    metadata=metadata,
-                    chat_context=resume_context or {},
-                    status=status,
-                    entrypoint=entrypoint,
-                    failure_kind=failure_kind,
-                )
+            # AUDIT-DISABLED: no row is written while the query_audit table is out of the schema.
+            # if audited:
+            #     # Written on every ending, not just the good one: a turn blocked as unsafe, stopped or broken is
+            #     # exactly what an audit trail exists to show.
+            #     await query_audit.write(
+            #         final_state=last_state,
+            #         metadata=metadata,
+            #         chat_context=resume_context or {},
+            #         status=status,
+            #         entrypoint=entrypoint,
+            #         failure_kind=failure_kind,
+            #     )
 
 
 async def resume_turn(
@@ -548,16 +550,18 @@ async def resume_turn(
             # corrected. The record is written by whichever attempt reaches an end.
             audited = False
             raise
-        finally:
-            if audited:
-                await query_audit.write(
-                    final_state=last_state,
-                    metadata=metadata,
-                    chat_context=state.get("chat_context") or {},
-                    status=status,
-                    entrypoint=ENTRYPOINT_RECOVERY,
-                    failure_kind=failure_kind,
-                )
+        # AUDIT-DISABLED: this whole `finally` was only the audit write, so it goes with it. The try keeps its
+        # except clauses, so removing the clause is valid; uncomment all of it together to restore.
+        # finally:
+        #     if audited:
+        #         await query_audit.write(
+        #             final_state=last_state,
+        #             metadata=metadata,
+        #             chat_context=state.get("chat_context") or {},
+        #             status=status,
+        #             entrypoint=ENTRYPOINT_RECOVERY,
+        #             failure_kind=failure_kind,
+        #         )
 
 
 async def close_run(run_id: str, state: GraphState | None = None, status: str = RUN_STATUS_COMPLETED) -> None:

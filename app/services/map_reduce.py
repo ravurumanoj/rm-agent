@@ -104,6 +104,8 @@ async def traced_reduce(
         kind=SpanKind.CHAIN,
         attributes={"app.map_reduce.level": level, "app.map_reduce.target": target, **prompt},
         input_value=content,
+        # A node of the agent graph, like the tool calls next to it, so a reduction shows up where it happened.
+        graph_node=_STEP_NAMES.get(level, "map_reduce"),
     ) as span, track_token_usage() as usage, quiet_llm_spans():
         result = await summarizer.reduce(
             content, goal=goal, context=context, force=True, budget_seconds=budget

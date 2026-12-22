@@ -29,9 +29,9 @@ class OrchestratorAgent(BaseAgent):
         )
 
         try:
-            # One span name for every phase (llm.orchestrator.decision), so each orchestrator visit reads the same in
-            # the trace; the phase is on the node span.
-            with llm_call("decision"):
+            # Named after the phase (llm.orchestrator.decision.routing / .replan / .human_in_the_loop / ...), so the
+            # prompt of each phase, the human-in-the-loop question included, can be found in the trace.
+            with llm_call(f"decision.{phase}"):
                 decision = await invoke_structured(
                     self.llm,
                     [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)],

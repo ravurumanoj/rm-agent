@@ -211,7 +211,10 @@ async def _execute_one(
     if output is None:
         return ExecutedCall(call_id, _error_observation(name, tool, error or "", error_kind, stats.attempts), record)
     if record.no_data:
-        return ExecutedCall(call_id, "NO DATA: the call succeeded but the source returned nothing for these arguments.", record)
+        return ExecutedCall(
+            call_id, "NO DATA: the call succeeded and the source has no records for it. That is a complete answer, "
+            "not a failure: report it as not found with the scope that was searched.", record,
+        )
     titles = "; ".join(s.title or s.source_id for s in output.sources)
     return ExecutedCall(call_id, f"{output.content}\n(sources: {titles})" if titles else output.content, record)
 
@@ -248,6 +251,7 @@ async def execute_tool_calls(
     *,
     iteration: int,
     seen_signatures: set[str],
+    failed_signatures: set[str],
     config: ReActConfig,
 ) -> list[ExecutedCall]:
     """Run requested calls concurrently; identical repeats are skipped with a hint to the model."""
@@ -257,7 +261,7 @@ async def execute_tool_calls(
     for call in calls:
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
         signature = _signature(str(call.get("name") or ""), args)
-        if signature in seen_signatures:
+        if signature in seen_signatures and signature not in failed_signatures:
             log.warning("[TOOL] duplicate_skipped name=%s args=%s (identical call already made)", call.get("name"), preview(args))
             pending.append(
                 ExecutedCall(
@@ -267,6 +271,10 @@ async def execute_tool_calls(
                 )
             )
             continue
+        name = str(call.get("name") or "")
+        if iteration > 1 and signature not in seen_signatures and any(s.startswith(f"{name}:") for s in seen_signatures):
+            # Not a duplicate, but worth seeing: the arguments show what changed (a period, a new id, a limit).
+            log.info("[TOOL] same_tool_again name=%s iteration=%s args=%s", name, iteration, preview(args))
         seen_signatures.add(signature)
         pending.append(
             asyncio.ensure_future(_run_one(call, tool_map, iteration, semaphore, config))

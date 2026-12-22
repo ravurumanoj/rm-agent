@@ -25,6 +25,7 @@ Self-contained (stdlib only).
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import logging
 import threading
@@ -84,7 +85,11 @@ class BlockingPool:
         self._in_flight += 1
         started = time.perf_counter()
         try:
-            return await loop.run_in_executor(self._pool(), functools.partial(fn, *args, **kwargs))
+            # A fresh copy of the caller's context per call, exactly as asyncio.to_thread does it: a plain
+            # run_in_executor hands the worker thread an empty context, so every ContextVar the call depends on
+            # (the turn's Unique identity, the correlation id, the current span) would read its default instead.
+            ctx = contextvars.copy_context()
+            return await loop.run_in_executor(self._pool(), functools.partial(ctx.run, fn, *args, **kwargs))
         finally:
             self._in_flight -= 1
             self._log.debug(

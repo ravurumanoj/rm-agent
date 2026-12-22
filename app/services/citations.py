@@ -3,13 +3,16 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Optional
 
+from app.constants import AGENT_ADMIN
 from app.schemas.citations import CitationChunk, CitationReference, ContentReference
 from app.utils.logger import logger
 from app.utils.markdown import tidy_markdown
 
 
 SOURCE_MARKER_PATTERN = r"\[source(\d+)\]"
-DEFAULT_REFERENCE_SOURCE = "rm-agent"
+# The origin a reference card shows for data our tools returned. Left to Unique (a natively streamed answer) it
+# was its own knowledge-base type, so tool data read "Knowledge base".
+DEFAULT_REFERENCE_SOURCE = "Sources"
 # Matches constants.SOURCE_REF_TOKEN, the placeholder tools put where they cite one of their sources.
 SOURCE_REF_TOKEN_PATTERN = re.compile(r"\[\[ref:[^\]]*\]\]")
 
@@ -91,6 +94,7 @@ class ReferenceManager:
             key = document_key(chunk.content_id, chunk.title, chunk.uri)
             existing = by_document.get(key)
             if existing is not None:
+                logger.debug("[CITATION] chunk_merged key=%s into=%s title=%s", key, existing.marker, chunk.title)
                 registered.append(existing)
                 continue
 
@@ -110,6 +114,7 @@ class ReferenceManager:
             )
             self._references.append(ref)
             by_document[key] = ref
+            logger.debug("[CITATION] chunk_registered key=%s marker=%s title=%s", key, ref.marker, chunk.title)
             registered.append(ref)
             self._next_index += 1
         merged = len(registered) - len({ref.source_number for ref in registered})
@@ -182,12 +187,7 @@ class ReferenceManager:
                         url=ref.uri,
                         sequence_number=sequence[number],
                         source_id=ref.content_id,
-                        source=str(
-                            ref.metadata.get("source")
-                            or ref.metadata.get("tool")
-                            or ref.metadata.get("agent")
-                            or DEFAULT_REFERENCE_SOURCE
-                        ),
+                        source=reference_source(ref.metadata),
                         original_index=[number],
                         description=ref.snippet,
                     )
@@ -196,6 +196,36 @@ class ReferenceManager:
 
         text = re.sub(SOURCE_MARKER_PATTERN, replace, answer_text or "", flags=re.IGNORECASE)
         return text, references
+
+
+def reference_source(metadata: dict[str, Any]) -> str:
+    """The origin a reference card shows: the firm's documents keep the source Unique gave them (they are its
+    knowledge base); everything our tools returned is DEFAULT_REFERENCE_SOURCE."""
+    if metadata.get("agent") == AGENT_ADMIN and metadata.get("source"):
+        return str(metadata["source"])
+    return DEFAULT_REFERENCE_SOURCE
+
+
+def with_reference_sources(unique_references: list[dict[str, Any]], citations: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Unique's references for a natively streamed answer, with `source` set as our own rendering sets it."""
+    metadata = {str(item.get("content_id") or ""): dict(item.get("metadata") or {}) for item in citations}
+    return [
+        {**ref, "source": reference_source(metadata.get(str(ref.get("sourceId") or ""), {}))}
+        for ref in unique_references
+    ]
+
+
+def readable_answer(answer_text: str, citations: Iterable[dict[str, Any]] | None) -> str:
+    """The answer as the RM reads it, for the trace: each [sourceN] becomes [k], numbered in order of first use as
+    the UI numbers them, followed by the references it cites with their title and link."""
+    if not citations:
+        return answer_text
+    text, references = ReferenceManager.from_citations(citations).to_message_references(answer_text)
+    text = re.sub(r"<sup>(\d+)</sup>", r"[\1]", text)
+    if not references:
+        return text
+    lines = [f"[{ref.sequence_number}] " + (f"[{ref.name}]({ref.url})" if ref.url else ref.name) for ref in references]
+    return text + "\n\nReferences:\n" + "\n".join(lines)
 
 
 def coerce_citation_chunk(raw: dict[str, Any]) -> CitationChunk:

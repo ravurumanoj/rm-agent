@@ -20,7 +20,7 @@ from app.components.llm_call_context import llm_call
 from app.components.messages import extract_text
 from app.graph.state import GraphState
 from app.constants import FALLBACK_FINAL_ANSWER, NODE_FINAL_AGENT
-from app.observability import record_current_failure
+from app.observability import llm_output_view, record_current_failure
 from app.prompts.final_agent import (
     FINAL_AGENT_SYSTEM_PROMPT,
     FINAL_AGENT_USER_TEMPLATE,
@@ -30,7 +30,7 @@ from app.prompts.final_agent import (
 from app.schemas.agent import CitationItem
 from app.schemas.final_response import FinalAnswer
 from app.schemas.orchestrator import ExtractedEntities
-from app.services.citations import ReferenceManager
+from app.services.citations import ReferenceManager, readable_answer, with_reference_sources
 from app.services.unique_chat import current_chat_context, native_streaming_enabled
 from app.services.unique_streaming import NativeStreamResult, build_search_context, can_stream_natively
 from app.utils.logger import logger, preview
@@ -191,12 +191,13 @@ class FinalAgent(BaseAgent):
         if not native_model():
             return None  # LLMaaS / non-Unique primary model: normal call, then the replay at delivery
         try:
-            result = await stream(
-                messages,
-                chat=chat,
-                search_context=build_search_context(references),
-                timeout_ms=int(node_timeout_seconds(NODE_FINAL_AGENT) * 1000),
-            )
+            with llm_output_view(lambda reply: readable_answer(reply, references)):  # the trace shows real citations
+                result = await stream(
+                    messages,
+                    chat=chat,
+                    search_context=build_search_context(references),
+                    timeout_ms=int(node_timeout_seconds(NODE_FINAL_AGENT) * 1000),
+                )
         except Exception as exc:
             logger.warning("[FINAL] native_stream_failed error=%s: %s; answering with the normal call",
                            type(exc).__name__, exc, exc_info=True)
@@ -233,7 +234,8 @@ class FinalAgent(BaseAgent):
         # reference exist, never that they point at the sources the model cited, so an answer can be accepted
         # with its citations mapped to the wrong documents. resolved_markers is where that would show.
         logger.info("[FINAL] native_stream_accepted %s", _mapping_evidence(streamed, references, text))
-        return text, {"rendered_text": streamed.rendered_text, "references": streamed.references}
+        # Unique labels its references with its own knowledge-base source; ours is written back with them.
+        return text, {"rendered_text": streamed.rendered_text, "references": with_reference_sources(streamed.references, references)}
 
     async def _add_citations(self, messages: list, text: str, references: list[dict[str, Any]]) -> str:
         """Sources exist but the answer cites none, so the UI would show no references: ask once to add them."""
@@ -252,5 +254,7 @@ class FinalAgent(BaseAgent):
         return text
 
     async def _generate(self, messages: list, references: list[dict[str, Any]]) -> str:
-        response = await self.llm.ainvoke(messages)
+        # The LLM span records the reply with its citations resolved, as the RM reads it; the model's text is unchanged.
+        with llm_output_view(lambda reply: readable_answer(reply, references)):
+            response = await self.llm.ainvoke(messages)
         return strip_unknown_markers(extract_text(response.content).strip(), references)

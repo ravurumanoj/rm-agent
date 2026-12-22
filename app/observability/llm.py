@@ -22,7 +22,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from openinference.instrumentation import (
     get_llm_attributes,
@@ -48,6 +48,21 @@ _TOTAL_KEYS = ("total_tokens", "totalTokens", "total")
 
 _quiet: ContextVar[bool] = ContextVar("observability_quiet_llm_spans", default=False)
 _no_span: ContextVar[bool] = ContextVar("observability_no_llm_spans", default=False)
+_output_view: ContextVar[Callable[[str], str] | None] = ContextVar("observability_llm_output_view", default=None)
+
+
+@contextmanager
+def llm_output_view(view: Callable[[str], str]) -> Generator[None]:
+    """LLM calls inside the block record their reply as view(reply), e.g. with citation markers resolved to the
+    references they name, so the trace reads like what the user is shown. The caller still gets the model's text."""
+    token = _output_view.set(view)
+    try:
+        yield
+    finally:
+        try:
+            _output_view.reset(token)
+        except ValueError:  # closed from another context: nothing to restore
+            pass
 
 
 @contextmanager
@@ -224,6 +239,12 @@ def record_llm_response(
         set_attributes(span, {**get_llm_token_count_attributes(counts), Attr.TOKENS_ESTIMATED: estimated})
     if _quiet.get():
         return
+    view = _output_view.get()
+    if view is not None and text:
+        try:
+            text = view(text)
+        except Exception:  # tracing must never fail the work it describes: keep the model's own text
+            pass
     record_output(span, text or ({"tool_calls": calls} if calls else text))
     reply = content_value({"role": "assistant", "content": text, **({"tool_calls": calls} if calls else {})})
     if reply is not None:

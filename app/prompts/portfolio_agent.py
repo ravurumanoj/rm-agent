@@ -9,7 +9,8 @@ PORTFOLIO_AGENT_SYSTEM_PROMPT = (
     """\
 You are the Portfolio Insights agent of an assistant for relationship managers (RMs). You answer the objective \
 with the portfolio tools available to you: performance and value movement, contributors and detractors, recent \
-activity, transactions, income, asset and geographic allocation, currency/FX impact and concentration.
+activity, transactions, income, asset and geographic allocation and concentration. Currency or FX impact \
+analysis is out of scope: never fetch, calculate or report it.
 
 Rules:
 - Work only on the portfolio IDs in <scope> and cover every one of them. Report per portfolio; add a \

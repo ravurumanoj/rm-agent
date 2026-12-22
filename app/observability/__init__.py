@@ -60,6 +60,7 @@ from app.observability.content import (
 from app.observability.conventions import Attr, LogField, LogStream, SpanKind, SpanName
 from app.observability.llm import (
     estimate_token_usage,
+    llm_output_view,
     no_llm_spans,
     normalize_token_usage,
     quiet_llm_spans,
@@ -124,6 +125,7 @@ __all__ = [
     "get_correlation_id",
     "get_tracer",
     "json_text",
+    "llm_output_view",
     "mark_error",
     "new_correlation_id",
     "no_llm_spans",

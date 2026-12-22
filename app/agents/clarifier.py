@@ -12,6 +12,7 @@ from __future__ import annotations
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.agents.base import BaseAgent
+from app.components.llm_call_context import llm_call
 from app.components.structured_output import invoke_structured, schema_instructions
 from app.config import settings
 from app.observability import record_current_retry
@@ -30,14 +31,16 @@ class ClarifierAgent(BaseAgent):
         )
         user_prompt = CLARIFIER_USER_TEMPLATE.format_map({"situation": situation})
         try:
-            draft = await invoke_structured(
-                self.llm,
-                [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)],
-                ClarificationDraft,
-                label="clarifier",
-                max_attempts=settings.AGENT_STRUCTURED_OUTPUT_ATTEMPTS,
-                on_retry=record_current_retry,
-            )
+            # Its own LLM span (e.g. llm.portfolio_agent.human_in_the_loop), so this prompt is visible in the trace.
+            with llm_call("human_in_the_loop"):
+                draft = await invoke_structured(
+                    self.llm,
+                    [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)],
+                    ClarificationDraft,
+                    label="clarifier",
+                    max_attempts=settings.AGENT_STRUCTURED_OUTPUT_ATTEMPTS,
+                    on_retry=record_current_retry,
+                )
         except Exception:
             logger.warning("[CLARIFIER] draft_failed; asking the RM in plain words instead", exc_info=True)
             return fallback

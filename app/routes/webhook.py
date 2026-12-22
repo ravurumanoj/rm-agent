@@ -20,6 +20,7 @@ from app.constants import (
 )
 from app.schemas.agent import WebhookEvent
 from app.services.chat_history import load_history, rollup_summary
+from app.services.citations import readable_answer
 from app.observability import Attr, query_context, record_failure, record_output, set_attributes, start_trace
 from app.services.hitl import HitlBudget, current_hitl_budget
 from app.utils.timeouts import current_turn_limit
@@ -520,7 +521,7 @@ async def _reply_salvaged(
             "[WEBHOOK] salvaged_reply_write_failed chat_id=%s; falling back to the plain timeout reply", ctx.chat_id
         )
         return False
-    record_output(span, answer.markdown)
+    record_output(span, readable_answer(answer.markdown, citations))
     set_attributes(span, {"app.turn.timeout_salvaged": True, "app.reply_length": len(answer.markdown)})
     return True
 

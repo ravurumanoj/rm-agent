@@ -41,7 +41,7 @@ from app.constants import (
     HITL_TEXT_TIMEOUT_SECONDS,
     HITL_TOOL_NAME,
 )
-from app.observability import Attr, set_current_attributes
+from app.observability import Attr, SpanName, record_output, set_current_attributes, start_span
 from app.schemas.hitl import HitlAnswer, HitlRequest
 from app.services import unique_elicitation
 from app.services.unique_cancellation import current_cancellation, raise_if_cancelled
@@ -174,7 +174,10 @@ async def ask(request: HitlRequest) -> HitlAnswer:
         # mid-wait, cancelling the question and leaving no deadline left to move. Whatever the RM does not use
         # is handed back as the block exits, so the limits stay as tight as ever on the work itself.
         with excused_wait(timeout):
-            answer = await _run(ctx, request, timeout=timeout)
+            # Its own span (step.hitl): the question and options exactly as the RM saw them, and what came back.
+            with start_span(SpanName.step(HITL_STEP_KEY), input_value=request.model_dump()) as span:
+                answer = await _run(ctx, request, timeout=timeout)
+                record_output(span, answer.model_dump())
     finally:
         waited = time.perf_counter() - started
         if budget is not None:

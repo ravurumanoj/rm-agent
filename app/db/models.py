@@ -32,64 +32,76 @@ class ChatHistorySummary(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
-class QueryAudit(Base):
-    """One insert-only row per turn: the compliance record of what the assistant did.
-
-    It never holds what the RM asked or what the assistant replied. Instead it holds the ids of those messages,
-    so an auditor opens them in Unique, which is the system of record for the text. What it does hold is the
-    shape of the turn: who asked, which accounts were touched, which agents and tools ran, what the guardrails
-    caught, and how it ended — including when it ended badly, which is the case a trail most needs to show.
-
-    Written for every terminal outcome (completed, cancelled, timed_out, failed), never updated afterwards. The
-    one exception to insert-only is the retention sweep, which deletes rows past QUERY_AUDIT_RETENTION_DAYS.
-    """
-
-    __tablename__ = "query_audit"
-    __table_args__ = (
-        # "Everything this RM did between two dates" — the most-run audit query.
-        Index("ix_query_audit_user_time", "user_id", "occurred_at"),
-        # Only the flagged rows, so the alerting query stays small whatever the table grows to.
-        Index("ix_query_audit_guardrail", "occurred_at", postgresql_where=text("guardrail_triggered")),
-        # "Every turn that touched account 1111" — WHERE account_ids @> '["1111"]' — as an index lookup.
-        Index("ix_query_audit_accounts", "account_ids", postgresql_using="gin"),
-    )
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    # Always present, and the join key to every log line and span of this turn.
-    correlation_id: Mapped[str] = mapped_column(String(128), unique=True)
-    # Absent when tracing is off, so nullable on purpose; never rely on it as a key.
-    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
-    entrypoint: Mapped[str] = mapped_column(String(16), default="")
-
-    user_id: Mapped[str] = mapped_column(String(128), default="")  # the RM who asked
-    user_name: Mapped[str] = mapped_column(String(256), default="")
-    company_id: Mapped[str] = mapped_column(String(128), default="")
-
-    # Pointers to the conversation instead of a copy of it.
-    chat_id: Mapped[str] = mapped_column(String(128), default="", index=True)
-    assistant_id: Mapped[str] = mapped_column(String(128), default="")
-    user_message_id: Mapped[str] = mapped_column(String(128), default="")
-    message_id: Mapped[str] = mapped_column(String(128), default="")
-
-    intent: Mapped[str] = mapped_column(String(32), default="")  # data_request / unsafe / out_of_scope / ...
-    outcome: Mapped[str] = mapped_column(String(32), default="")
-    status: Mapped[str] = mapped_column(String(16), default="")  # completed / cancelled / timed_out / failed
-    # A short code, never a message: messages can carry the content this table must not hold.
-    failure_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
-
-    # What client data the turn reached. account_ids answers "every access to this account".
-    account_ids: Mapped[list] = mapped_column(JSONB, default=list)
-    agents_used: Mapped[list] = mapped_column(JSONB, default=list)
-    tools_called: Mapped[dict] = mapped_column(JSONB, default=dict)  # {tool_name: call_count}
-
-    guardrail_triggered: Mapped[bool] = mapped_column(Boolean, default=False)
-    guardrail_categories: Mapped[list] = mapped_column(JSONB, default=list)
-    sufficiency_verdict: Mapped[str] = mapped_column(String(16), default="")
-    grounding_issue_count: Mapped[int] = mapped_column(SmallInteger, default=0)
-
-    model: Mapped[str] = mapped_column(String(64), default="")  # which model answered
-    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+# ---------------------------------------------------------------------------
+# AUDIT-DISABLED: the compliance audit trail is switched off (AUDIT_ENABLED=false).
+#
+# Commenting the model out is what keeps the table out of Base.metadata, so init_db()/create_all() no longer
+# creates `query_audit` or its three indexes. The other three models here are untouched and still created.
+#
+# To restore, uncomment this class and the matching AUDIT-DISABLED blocks in:
+#   app/services/retention.py   (the QueryAudit import and its RetentionRule)
+#   app/graph/runner.py         (the query_audit import and the two write call sites)
+# `SmallInteger` and `JSONB` in the imports above are used only by this class, so they read as unused until it
+# comes back; they are left in place on purpose.
+# ---------------------------------------------------------------------------
+# class QueryAudit(Base):
+#     """One insert-only row per turn: the compliance record of what the assistant did.
+#
+#     It never holds what the RM asked or what the assistant replied. Instead it holds the ids of those messages,
+#     so an auditor opens them in Unique, which is the system of record for the text. What it does hold is the
+#     shape of the turn: who asked, which accounts were touched, which agents and tools ran, what the guardrails
+#     caught, and how it ended — including when it ended badly, which is the case a trail most needs to show.
+#
+#     Written for every terminal outcome (completed, cancelled, timed_out, failed), never updated afterwards. The
+#     one exception to insert-only is the retention sweep, which deletes rows past QUERY_AUDIT_RETENTION_DAYS.
+#     """
+#
+#     __tablename__ = "query_audit"
+#     __table_args__ = (
+#         # "Everything this RM did between two dates" — the most-run audit query.
+#         Index("ix_query_audit_user_time", "user_id", "occurred_at"),
+#         # Only the flagged rows, so the alerting query stays small whatever the table grows to.
+#         Index("ix_query_audit_guardrail", "occurred_at", postgresql_where=text("guardrail_triggered")),
+#         # "Every turn that touched account 1111" — WHERE account_ids @> '["1111"]' — as an index lookup.
+#         Index("ix_query_audit_accounts", "account_ids", postgresql_using="gin"),
+#     )
+#
+#     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+#     # Always present, and the join key to every log line and span of this turn.
+#     correlation_id: Mapped[str] = mapped_column(String(128), unique=True)
+#     # Absent when tracing is off, so nullable on purpose; never rely on it as a key.
+#     trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+#     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
+#     entrypoint: Mapped[str] = mapped_column(String(16), default="")
+#
+#     user_id: Mapped[str] = mapped_column(String(128), default="")  # the RM who asked
+#     user_name: Mapped[str] = mapped_column(String(256), default="")
+#     company_id: Mapped[str] = mapped_column(String(128), default="")
+#
+#     # Pointers to the conversation instead of a copy of it.
+#     chat_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+#     assistant_id: Mapped[str] = mapped_column(String(128), default="")
+#     user_message_id: Mapped[str] = mapped_column(String(128), default="")
+#     message_id: Mapped[str] = mapped_column(String(128), default="")
+#
+#     intent: Mapped[str] = mapped_column(String(32), default="")  # data_request / unsafe / out_of_scope / ...
+#     outcome: Mapped[str] = mapped_column(String(32), default="")
+#     status: Mapped[str] = mapped_column(String(16), default="")  # completed / cancelled / timed_out / failed
+#     # A short code, never a message: messages can carry the content this table must not hold.
+#     failure_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
+#
+#     # What client data the turn reached. account_ids answers "every access to this account".
+#     account_ids: Mapped[list] = mapped_column(JSONB, default=list)
+#     agents_used: Mapped[list] = mapped_column(JSONB, default=list)
+#     tools_called: Mapped[dict] = mapped_column(JSONB, default=dict)  # {tool_name: call_count}
+#
+#     guardrail_triggered: Mapped[bool] = mapped_column(Boolean, default=False)
+#     guardrail_categories: Mapped[list] = mapped_column(JSONB, default=list)
+#     sufficiency_verdict: Mapped[str] = mapped_column(String(16), default="")
+#     grounding_issue_count: Mapped[int] = mapped_column(SmallInteger, default=0)
+#
+#     model: Mapped[str] = mapped_column(String(64), default="")  # which model answered
+#     total_tokens: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class ClientContact(Base):

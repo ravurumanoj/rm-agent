@@ -23,13 +23,14 @@ from app.constants import (
     CHAT_SUMMARY_RETENTION_DAYS,
     CLIENT_CONTACT_RETENTION_DAYS,
     GRAPH_CHECKPOINT_RETENTION_DAYS,
-    QUERY_AUDIT_RETENTION_DAYS,
+    # AUDIT-DISABLED: QUERY_AUDIT_RETENTION_DAYS,
     RETENTION_DELETE_BATCH_SIZE,
     RETENTION_SWEEP_INTERVAL_HOURS,
 )
 from app.db import session as db_session
 from app.db.calls import db_call
-from app.db.models import ChatHistorySummary, ClientContact, GraphRunCheckpoint, QueryAudit
+# AUDIT-DISABLED: QueryAudit dropped from this import; the model itself is commented out in app/db/models.py.
+from app.db.models import ChatHistorySummary, ClientContact, GraphRunCheckpoint
 from app.utils.logger import logger
 
 
@@ -49,8 +50,9 @@ class RetentionRule:
 RETENTION_TABLES: tuple[RetentionRule, ...] = (
     RetentionRule("chat_history_summary", ChatHistorySummary, ChatHistorySummary.updated_at, CHAT_SUMMARY_RETENTION_DAYS),
     RetentionRule("client_contact", ClientContact, ClientContact.updated_at, CLIENT_CONTACT_RETENTION_DAYS),
+    # AUDIT-DISABLED: there is no query_audit table to sweep.
     # The only deletion the audit trail ever sees; nothing else may change a row once it is written.
-    RetentionRule("query_audit", QueryAudit, QueryAudit.occurred_at, QUERY_AUDIT_RETENTION_DAYS),
+    # RetentionRule("query_audit", QueryAudit, QueryAudit.occurred_at, QUERY_AUDIT_RETENTION_DAYS),
     # Only interrupted runs ever get this old: a finished turn deletes its own row.
     RetentionRule(
         "graph_run_checkpoint", GraphRunCheckpoint, GraphRunCheckpoint.updated_at, GRAPH_CHECKPOINT_RETENTION_DAYS

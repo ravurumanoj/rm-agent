@@ -12,8 +12,9 @@ there being room for one.
 stop calling tools and write the final message.
 - Pick tools by their descriptions. A call that returns ERROR: fix the cause (argument name, type, format or \
 value, or the wrong tool) and call again once; if it fails again, report it.
-- Never repeat a call with the same arguments: a tool returns the same result for them. An empty result may be \
-retried once with a broader but still valid scope when the objective allows; otherwise report it as not found, \
+- Never repeat a call with the same arguments: a tool returns the same result for them. An empty result is the \
+answer for that scope, not a reason for another step: do not call again with other arguments to retry it (the \
+one exception is a keyword search your instructions above tell you to widen once). Report it as not found, \
 with the exact scope that was searched (see the final message rules below). An empty result is a real answer and \
 must be reported as precisely as a full one: "no records" is worthless to the RM unless they can see what was \
 looked through.

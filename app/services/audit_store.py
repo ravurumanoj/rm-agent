@@ -1,5 +1,9 @@
 """Postgres store for the compliance audit trail (table query_audit).
 
+AUDIT-DISABLED: nothing imports this module at present. The audit trail is off, and `QueryAudit` is commented
+out in app/db/models.py, so importing this would raise ImportError. Left intact rather than commented out so
+re-enabling is only the three AUDIT-DISABLED blocks named in app/db/models.py. Do not import it until then.
+
 Self-contained: it only needs app.db. The write runs the blocking SQLAlchemy work in a thread and RAISES on
 failure (including when Postgres is disabled), so the caller decides how to degrade.
 

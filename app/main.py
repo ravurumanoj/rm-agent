@@ -212,11 +212,11 @@ def create_app() -> FastAPI:
         finally:
             # One access line per request, correlated (uvicorn's own access log carries no correlation id).
             status_code = response.status_code if response is not None else 500
-            (logger.debug if request.url.path == "/health" else logger.info if status_code < 500 else logger.error)(
-                "[HTTP] request method=%s path=%s status=%s duration_ms=%s client=%s",
-                request.method, request.url.path, status_code, int((time.perf_counter() - started) * 1000),
-                request.client.host if request.client else "-",
-            )
+            # (logger.debug if request.url.path == "/health" else logger.info if status_code < 500 else logger.error)(
+            #     "[HTTP] request method=%s path=%s status=%s duration_ms=%s client=%s",
+            #     request.method, request.url.path, status_code, int((time.perf_counter() - started) * 1000),
+            #     request.client.host if request.client else "-",
+            # )
             reset_correlation_id(token)
 
         response.headers[CORRELATION_ID_HEADER] = correlation_id

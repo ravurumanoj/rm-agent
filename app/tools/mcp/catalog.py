@@ -18,6 +18,7 @@ class CatalogTool:
     system_prompt: str = ""
     tool_format_information: str = ""
     reference_mapping: dict[str, Any] = field(default_factory=dict)
+    agent: str = ""  # the agent the payload assigns this tool to ("portfolio", "client_interaction"), lowercase
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ def parse_catalog(raw: list[dict[str, Any]] | None) -> list[CatalogServer]:
                 system_prompt=_text(tool.get("systemPrompt")),
                 tool_format_information=_text(tool.get("toolFormatInformation")),
                 reference_mapping=_dict(tool.get("referenceMapping")),
+                agent=_text(tool.get("agent")).lower(),
             )
             for tool in item.get("tools") or []
             if isinstance(tool, dict) and _text(tool.get("name"))

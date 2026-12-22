@@ -16,6 +16,7 @@ from app.constants import (
     AGENT_STATUS_NO_DATA,
     AGENT_STATUS_PARTIAL,
     AGENT_TERMINATED_TIMEOUT,
+    CITATION_FIELDS,
     NODE_STAGE_DISPATCH,
     NODE_STAGE_JOIN,
     agent_step_name,
@@ -24,7 +25,8 @@ from app.graph.nodes.common import NodeFn, traced_node
 from app.graph.state import AgentNodeInput, GraphState
 from app.graph.step_text import result_tokens, stage_label, volume_phrase
 from app.schemas.agent_io import AgentResult, AgentTask
-from app.utils.humanize import plural
+from app.services.call_descriptor import normalize_key
+from app.utils.humanize import join_items, plural
 from app.utils.logger import logger
 
 
@@ -74,8 +76,34 @@ def describe_agent_result(update: dict[str, Any]) -> str:
         details.append(plural(len(result.sources), "source"))
     connectors = _unconnected(result)
     if connectors:
-        details.append(f"{_connector_phrase(connectors)} not connected")
+        accounts = _refused_accounts(result, AUTH_REQUIRED)
+        refused = f" or not authorized for {accounts}" if accounts else ""
+        details.append(f"{_connector_phrase(connectors)} not connected{refused}")
+    denied = _refused_accounts(result, ENTITLEMENT_DENIED)
+    if denied:
+        details.append(f"not authorized for {denied}")
     return f"{name}: {headline}" + (f" ({', '.join(details)})" if details else "")
+
+
+# Argument names that carry an account or portfolio ID: the citation spec's own list (app/constants.py).
+_ACCOUNT_KEYS = frozenset(
+    key for field in CITATION_FIELDS if field.label == "Account" for keys in field.slots.values() for key in keys
+)
+
+
+def _refused_accounts(result: AgentResult, error_kind: str) -> str:
+    """"accounts 1111 and 2222": the account IDs the calls refused with error_kind asked for; "" when none is known."""
+    ids: list[str] = []
+    for record in result.tool_calls:
+        if record.succeeded or record.error_kind != error_kind:
+            continue
+        for key, value in record.arguments.items():
+            if normalize_key(key) not in _ACCOUNT_KEYS:
+                continue
+            for item in value if isinstance(value, list) else [value]:
+                if str(item).strip() and str(item) not in ids:
+                    ids.append(str(item))
+    return f"{'account' if len(ids) == 1 else 'accounts'} {join_items(ids)}" if ids else ""
 
 
 def _unconnected(result: AgentResult) -> list[str]:
@@ -98,12 +126,19 @@ def _failure_reason(result: AgentResult) -> str:
     if connectors:
         phrase = _connector_phrase(connectors)
         verb = "are" if phrase.endswith("connectors") else "is"
+        accounts = _refused_accounts(result, AUTH_REQUIRED)
+        if accounts:  # a missing login and an account the RM may not see can come back as the same refusal
+            return (
+                f", {phrase} {verb} not connected or you're not authorized for {accounts} "
+                "(if not connected, use Connect above the message box)"
+            )
         return f", {phrase} {verb} not connected (use Connect above the message box)"
     kinds = {record.error_kind for record in result.tool_calls if not record.succeeded}
     # Said before the technical reasons, and without mentioning Connect: the source answered, it just will not
     # hand this data to this user, and there is nothing for them to press.
     if ENTITLEMENT_DENIED in kinds:
-        return ", that data isn't available to you"
+        accounts = _refused_accounts(result, ENTITLEMENT_DENIED)
+        return f", you're not authorized for {accounts}" if accounts else ", that data isn't available to you"
     if result.terminated_reason == AGENT_TERMINATED_TIMEOUT or TIMED_OUT in kinds:
         return ", it took too long to respond"
     if result.error or kinds & {ErrorKind.RETRYABLE.value, CIRCUIT_OPEN}:

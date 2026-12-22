@@ -5,9 +5,11 @@ Usage:
 `post_validate` may raise ValueError to reject an otherwise valid object; the message is fed back to the model.
 
 How a model reply is handled:
-1. Output that is not parseable JSON: one pass of LangChain's OutputFixingParser (langchain-classic), which
-   shows the model the schema, its broken output and the error.
-2. Schema or post_validate rejections: a reprompt inside the original conversation, so the model fixes the
+1. Output that is almost valid JSON (a missing closing brace, a trailing comma, an unclosed string): repaired
+   locally with json_repair, with no LLM call.
+2. Output that still is not parseable JSON: one pass of LangChain's OutputFixingParser (langchain-classic), which
+   shows the model the schema, its broken output and the parse error, and asks it to find the cause and fix it.
+3. Schema or post_validate rejections: a reprompt inside the original conversation, so the model fixes the
    content with full context. The fixer is not used here: without the conversation it would invent content.
 """
 
@@ -17,12 +19,13 @@ import json
 import logging
 from typing import Any, Callable, TypeVar
 
+from json_repair import repair_json
 from langchain_classic.output_parsers.fix import OutputFixingParser
-from langchain_classic.output_parsers.prompts import NAIVE_FIX_PROMPT
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.output_parsers import BaseOutputParser, StrOutputParser
 from langchain_core.prompt_values import PromptValue
+from langchain_core.prompts import PromptTemplate
 from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel
 
@@ -33,6 +36,38 @@ from app.components.text_preview import preview
 log = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+# OutputFixingParser's prompt for output that could not be parsed (variables: instructions, completion, error).
+JSON_FIX_PROMPT = PromptTemplate.from_template(
+    """The output below was meant to be one JSON object following these instructions, but it is not valid JSON.
+
+Instructions:
+{instructions}
+
+Output:
+{completion}
+
+Parse error:
+{error}
+
+First find why it failed, using the parse error to locate the spot: a missing or extra closing brace or bracket, \
+a missing comma or colon, an unclosed string, a quote or line break inside a string that is not escaped, a \
+trailing comma, single quotes instead of double quotes, comments, markdown fences or text around the object, or an \
+object cut off before its end. Then return the same content as one complete, valid JSON object: change only what \
+makes it invalid, never add, drop or reword content. Output the JSON object only."""
+)
+
+# Appended to the conversation when a reply is rejected, so the model works out the cause before answering again.
+RETRY_INSTRUCTION = """\
+That output was rejected: {error}
+
+Before you answer again, find the cause in your previous output:
+- Not valid JSON: check that every brace and bracket is closed, every string is closed and uses double quotes, \
+quotes and line breaks inside strings are escaped, there is no trailing comma, comment or text outside the \
+object, and the object is complete, not cut off.
+- Failed the schema or a rule: correct exactly what the error names (a missing field, a wrong type, a value that \
+is not allowed, a rule that was broken) and keep every other field as it was.
+Then return the complete corrected JSON object only: no markdown fences, no commentary."""
 
 
 class StructuredOutputError(RuntimeError):
@@ -49,18 +84,28 @@ def schema_instructions(schema: type[BaseModel]) -> str:
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Return the first JSON object in text, tolerating code fences and surrounding prose."""
+    """Return the first JSON object in text, tolerating code fences and surrounding prose.
+
+    Almost-valid JSON (a missing closing brace, a trailing comma) is repaired with json_repair before the next "{"
+    is tried, so a cut-off object is never mistaken for one of its own inner objects. The error says why the JSON
+    is invalid, so the reprompt can tell the model what to fix.
+    """
     decoder = json.JSONDecoder()
     start = text.find("{")
+    error: json.JSONDecodeError | None = None
     while start != -1:
         try:
             value, _ = decoder.raw_decode(text[start:])
-        except json.JSONDecodeError:
-            value = None
+        except json.JSONDecodeError as exc:
+            error = error or exc
+            repaired = repair_json(text[start:], return_objects=True)
+            value = repaired if isinstance(repaired, dict) and repaired else None  # nothing recovered: next "{"
+            if value is not None:
+                log.info("[STRUCTURED] json_repaired error=%s", exc)
         if isinstance(value, dict):
             return value
         start = text.find("{", start + 1)
-    raise ValueError("No JSON object found in model output")
+    raise ValueError(f"Invalid JSON in model output: {error}" if error else "No JSON object found in model output")
 
 
 class JsonObjectParser(BaseOutputParser[dict]):
@@ -91,7 +136,7 @@ async def fix_json_with_llm(llm: Any, schema: type[BaseModel], text: str, *, lab
 
     fixer = OutputFixingParser(
         parser=JsonObjectParser(format_instructions=schema_instructions(schema)),
-        retry_chain=NAIVE_FIX_PROMPT | RunnableLambda(_call_llm) | StrOutputParser(),
+        retry_chain=JSON_FIX_PROMPT | RunnableLambda(_call_llm) | StrOutputParser(),
         max_retries=1,
         legacy=False,
     )
@@ -155,7 +200,7 @@ async def invoke_structured(
             conversation = [
                 *conversation,
                 AIMessage(content=text),
-                HumanMessage(content=f"That output was rejected: {exc}\nReturn only the corrected JSON object."),
+                HumanMessage(content=RETRY_INSTRUCTION.format(error=exc)),
             ]
 
     log.error("[STRUCTURED] gave_up label=%s attempts=%s last_error=%s", label, max_attempts, preview(str(last_error)))
