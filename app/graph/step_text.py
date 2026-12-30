@@ -11,6 +11,8 @@ from __future__ import annotations
 from typing import Any, Iterable, Sequence
 
 from app.components.map_reduce.chunking import estimate_tokens
+from app.components.react.models import ToolCallRecord
+from app.config import settings
 from app.constants import AGENT_ADMIN, AGENT_CLIENT_INTERACTION, AGENT_PORTFOLIO, AGENT_TO_NODE, agent_step_name
 from app.schemas.agent_io import AgentResult
 from app.utils.humanize import compact_number, duration_phrase, join_items
@@ -44,9 +46,19 @@ def evidence_tokens(evidence: dict[str, str]) -> int:
     return sum(estimate_tokens(text) for text in evidence.values())
 
 
+def retrieved_tokens(records: Iterable[ToolCallRecord]) -> int:
+    """Size of what the calls brought back before any condensing: the same figure when the data arrives and after
+    map-reduce has condensed it, so the live step and the agent's closing step agree."""
+    return sum(
+        record.reduced_from_tokens or estimate_tokens(record.output.content, settings.MAP_REDUCE_CHARS_PER_TOKEN)
+        for record in records
+        if record.output is not None and not record.no_data
+    )
+
+
 def result_tokens(result: AgentResult) -> int:
     """Size of everything this agent's successful calls brought back."""
-    return sum(estimate_tokens(call.output.content) for call in result.tool_calls if call.output is not None)
+    return retrieved_tokens(result.tool_calls)
 
 
 def stage_label(state: Any) -> str | None:

@@ -444,12 +444,16 @@ continues with what is left (stale summary + the turns it misses, or no history 
 When tool results are too large for the model's context, they are split into chunks, the relevant facts are extracted
 from each chunk in parallel, and the results are merged.
 
+The ReAct loop checks both individual and accumulated tool results as soon as a batch returns, before its next
+reasoning call or forced summary. Earlier observations and their records are updated together when consolidated.
+The later evidence-level check remains in place for results merged across agents.
+
 | Setting | Default | Purpose |
 |---|---|---|
 | `MAP_REDUCE_ENABLED` | `true` | Turn the consolidation on/off |
 | `MAP_REDUCE_CONTEXT_WINDOW_TOKENS` | `128000` | Context window of the model in use |
 | `MAP_REDUCE_AGENT_CONTEXT_SHARE` | `0.5` | Share of the window tool results may fill inside one agent run |
-| `MAP_REDUCE_TRIGGER_TOKENS` | `40000` | A result (or one step's results together) above this is consolidated |
+| `MAP_REDUCE_TRIGGER_TOKENS` | `40000` | A result or accumulated agent results above this are consolidated before the next reasoning/summary call |
 | `MAP_REDUCE_MIN_TOKENS` | `4000` | Results below this are never consolidated |
 | `MAP_REDUCE_CHUNK_TOKENS` | `24000` | Chunk size per extraction call |
 | `MAP_REDUCE_MAX_PARALLEL` | `4` | Extraction calls at once |
@@ -702,6 +706,11 @@ size helpers in `app/graph/step_text.py`, and the closing text in the `describe_
 A node whose step text depends on the state passes `label=` to `traced_node` (only the stage announcement does).
 Token figures are estimates from `estimate_tokens`, the same sizer map-reduce uses.
 
+ReAct agents also open an analysis step with the raw result size immediately after retrieval, before access review,
+consolidation or further reasoning. It closes when the agent finishes analysing the information, or as failed when
+analysis fails. Later retrieval batches announce their additional raw volume separately. The agent's own closing
+step reports the same raw size (`retrieved_tokens`), not the size left after map-reduce.
+
 ### Progress bar
 
 Alongside the steps, a turn drives the percentage bar on the assistant message via Unique's `MessageExecution`
@@ -763,6 +772,14 @@ that names ids, then — only when neither does and the RM points back at what w
 one") — **the newest Assistant answer in the history that names ids**. That third step reads one answer only and
 never merges it with another turn's set, so a reference to "those accounts" resolves instead of forcing a
 clarification. A latest message that moves to a different client or account carries nothing over, at every step.
+
+Recent conversation takes priority over the older summary's `Identifiers` section. That section is historical
+memory, not active portfolio scope; summary entries retain their dated speaker and portfolio set rather than
+merging IDs from different turns into one inventory.
+
+When a portfolio tool's schema supports a list of IDs, the prompt requests one call with all in-scope IDs.
+Separate calls are reserved for single-ID schemas, explicitly requested individual calls, or distinct constraints
+that cannot share one call. Per-portfolio reporting and comparisons still use batched retrieval.
 
 ### Telling the RM what was searched when nothing was found
 
@@ -884,7 +901,7 @@ framework auto-instrumentation are not exported.
 | Span | Kind | Created by |
 |---|---|---|
 | `query` (root: always a new trace, covers the whole turn) | CHAIN | the webhook turn, `/agent/chat`, `/agent/stream` |
-| `step.<name>` | CHAIN | steps outside the graph: `load_history`, `map_reduce_tool_output`, `map_reduce_evidence` |
+| `step.<name>` | CHAIN | steps outside the graph: `load_history`, `map_reduce_tool_output`, `map_reduce_agent_output`, `map_reduce_evidence` |
 | `node.<graph_node>` | CHAIN | graph nodes that do work (not `stage_dispatch`, `stage_join` or the agent nodes) |
 | `agent.<agent>` | AGENT | ReAct agents and the admin agent (the agent's node) |
 | `tool.<tool>` | TOOL | every tool call and the CLM call |
@@ -941,7 +958,9 @@ framework auto-instrumentation are not exported.
 - Retries: every failed attempt that is retried is a `retry` event with its reason (error type, message, HTTP status
   when known): on the LLM span, on the tool span (tool calls and the CLM call), and on `node.orchestrator` /
   `node.sufficiency_check` when an LLM reply was rejected and asked again.
-- Map-reduce: one step span per reduction, at agent level (`step.map_reduce_tool_output`, a large tool result) and
+- Map-reduce: one step span per reduction, at agent level (`step.map_reduce_tool_output`, a large tool result or a
+  filling context; `step.map_reduce_agent_output`, an agent's results together over the trigger; both run before the
+  agent's next reasoning step) and
   at synthesis level (`step.map_reduce_evidence`, an agent's evidence block), traced as one activity however many
   LLM calls it takes. Its input is the original content, its prompt is the goal and context it consolidates for
   (`app.map_reduce.goal` / `.context`) and its output is the final consolidated text, all as the content mode allows

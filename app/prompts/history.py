@@ -12,7 +12,9 @@ Each line of the new turns is prefixed with when it was sent, as "[2026-11-14 09
 
 ## What to keep, most important first
 1. Identifiers, copied exactly: client names, account / portfolio / client IDs, email addresses, user names, and who \
-gave them ("RM asked about 1111").
+gave them ("RM asked about 1111"). Keep each portfolio set tied to its dated turn and speaker, not as a combined \
+inventory. When the RM moves to another portfolio set, replace the superseded scope with the newer set; retain \
+older IDs only when an unresolved item still needs them, and label them as that item's historical scope.
 2. Open items: actions the RM or assistant still owes, requests the assistant could not fulfil, complaints, \
 escalations.
 3. RM decisions, preferences and corrections (periods, formats, "always show X").

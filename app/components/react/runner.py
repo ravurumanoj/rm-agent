@@ -26,7 +26,7 @@ from app.components.react.models import (
     ReActOutcome,
     ReActStep,
 )
-from app.components.react.tool_executor import execute_tool_calls
+from app.components.react.tool_executor import ExecutedCall, execute_tool_calls
 from app.components.text_preview import preview
 from app.components.react.tool_executor import _signature
 
@@ -45,6 +45,8 @@ class ReActRunner:
         outcome = ReActOutcome(terminated_reason=TERMINATED_MAX_ITERATIONS)
         seen: set[str] = set()
         failed: set[str] = set()
+        observations: list[ExecutedCall] = []
+        positions: list[int] = []  # index in `messages` of each observation's ToolMessage
         log.debug("[REACT] start tools=%s max_iterations=%s", sorted(self._tool_map), self._config.max_iterations)
 
         for iteration in range(1, max(1, self._config.max_iterations) + 1):
@@ -89,13 +91,22 @@ class ReActRunner:
                 # Before any condensing, so the hook still sees what the source actually returned.
                 executed = await self._config.on_tool_results(executed)
             if self._config.reduce_observations is not None:
-                # Large results are consolidated before they enter the conversation and fill the context window.
-                conversation_chars = sum(len(extract_text(message.content)) for message in messages)
-                executed = await self._config.reduce_observations(executed, conversation_chars)
+                # Check all results before the next reasoning call, not after its final summary.
+                conversation_chars = sum(len(extract_text(message.content)) for message in messages) - sum(
+                    len(item.observation) for item in observations
+                )
+                previous_count = len(observations)
+                observations = await self._config.reduce_observations([*observations, *executed], conversation_chars)
+                # By position, not tool_call_id: ids can repeat (the Unique client falls back to call_<tool name>).
+                for position, item in zip(positions, observations[:previous_count]):
+                    messages[position] = ToolMessage(content=item.observation, tool_call_id=item.call_id)
+                executed = observations[previous_count:]
+            else:
+                observations.extend(executed)
             for item in executed:
+                positions.append(len(messages))
                 messages.append(ToolMessage(content=item.observation, tool_call_id=item.call_id))
-                if item.record is not None:
-                    outcome.records.append(item.record)
+            outcome.records = [item.record for item in observations if item.record is not None]
             # Every call repeated an earlier one, so another step cannot bring new data.
             if all(item.record is None for item in executed):
                 log.warning("[REACT] repeated_calls_only iteration=%s; stopping and forcing the final summary", iteration)

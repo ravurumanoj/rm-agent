@@ -37,6 +37,37 @@ def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def tag_tools(servers: list[dict[str, Any]], configuration: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """payload.mcpServers, with each tool's "agent" taken from the module configuration (payload.configuration).
+
+    Unique tags a tool with its agent in configuration.tools: {"name": "<tool>", "agent": "portfolio",
+    "configuration": {"mcpServerId": "<server id>"}}. The mcpServers tools carry no tag, and their name is the full
+    "<server id>_<tool>", so that is the key matched here. A tool that already has an "agent" keeps it.
+    """
+    tags: dict[str, str] = {}
+    items = _dict(configuration).get("tools")
+    for item in items if isinstance(items, list) else []:
+        item = _dict(item)
+        server_id = _text(_dict(item.get("configuration")).get("mcpServerId"))
+        name, agent = _text(item.get("name")), _text(item.get("agent"))
+        if server_id and name and agent:
+            tags[f"{server_id}_{name}"] = agent
+    return [
+        {
+            **server,
+            "tools": [
+                {**tool, "agent": tags[_text(tool.get("name"))]}
+                if isinstance(tool, dict) and not tool.get("agent") and _text(tool.get("name")) in tags
+                else tool
+                for tool in server["tools"]
+            ],
+        }
+        if tags and isinstance(server.get("tools"), list)
+        else server
+        for server in servers
+    ]
+
+
 def parse_catalog(raw: list[dict[str, Any]] | None) -> list[CatalogServer]:
     servers: list[CatalogServer] = []
     for item in raw or []:

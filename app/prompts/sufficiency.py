@@ -26,7 +26,8 @@ section, or the call failed or returned nothing.
 period in the request ("last 30 days", "this quarter") against the current date in the request context before \
 judging whether the period matches.
 - Required fields are missing:
-  - portfolio: as-of date, portfolio ID, reporting currency, valuation basis and source for each portfolio;
+  - portfolio: as-of date, portfolio ID, reporting currency (the data's `effectiveCurrency`), valuation basis and \
+source for each portfolio;
   - client_interaction: the date and the meeting, transcript or email behind each point;
   - admin: an answer from the firm's documents that addresses the RM's question, with citations; when the RM \
 asked how to do something, the steps. Approvals, exceptions, required documents or responsible teams that the \

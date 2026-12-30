@@ -273,7 +273,12 @@ WHERE "attributes.app.llm_call" LIKE '%map_reduce%'
 # Title        : 5. Citation coverage %
 # Description  : Average share of answer statements that cite a source, for data requests only.
 # How it works : Average of app.quality.citation_coverage over data-request turns that ended with an answer.
-# Notes        : The CASE counts an answer that cites nothing (no coverage value) as 0 %.
+# Notes        : Statements are sentences, list items and table data rows: the units the answer prompt cites.
+#                Headings, bold label lines, lead-ins ending in ':', table header rows and calculated values are
+#                not counted. Markers: [sourceN], [N] and <sup>N</sup>, also when placed after the full stop.
+#                Plain-language explanations still count, so a well-cited answer can read a little under 100 %.
+# Notes        : The CASE counts a turn with nothing to measure (no coverage value) as 0 %; an answer that cites
+#                nothing already has coverage 0. Turns recorded before this rule were scored without table rows.
 # Widget       : Single value tile and/or time series.
 # ------------------------------------------------------------------------------------------------------------------
 ARIZE_METRIC_CITATION_COVERAGE_PCT = """

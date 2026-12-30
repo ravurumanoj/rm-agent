@@ -17,6 +17,7 @@ from app.components.react.models import ToolCallRecord
 from app.config import settings
 from app.constants import (
     AGENT_STATUS_ERROR,
+    AI_GENERATED_MARKER,
     INTENT_OUT_OF_SCOPE,
     INTENT_UNSAFE,
     OUTCOME_DEGRADED,
@@ -39,8 +40,13 @@ from app.observability import shutdown_observability as _shutdown_observability
 from app.services.citations import readable_answer
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost"}
-_CITATION_MARKER = re.compile(r"\[source\d+\]|<sup>\s*\d+\s*</sup>", re.IGNORECASE)
-_HEADING_OR_RULE = re.compile(r"^\s*(#|\||>?\s*$|-{3,})")
+_CITATION_MARKER = re.compile(r"\[(?:source)?\d+\]|<sup>\s*\d+\s*</sup>", re.IGNORECASE)
+_CITATION_AFTER_SENTENCE = re.compile(
+    rf"([.!?])[ \t]*((?:(?:{_CITATION_MARKER.pattern})[ \t]*)+)", re.IGNORECASE
+)
+_HEADING_OR_RULE = re.compile(r"^\s*(#|>?\s*$|-{3,})")
+_TABLE_RULE = re.compile(r"^\s*\|[\s|:-]*$")  # the |---|---| line under a table's header row
+_LABEL_ONLY = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?\*\*[^*]+\*\*:?\s*$")  # "**Heading**", "- **Label:**"
 
 
 # --- setup ---------------------------------------------------------------------------------------------------
@@ -198,17 +204,30 @@ def answering_model(final_state: dict[str, Any] | None = None) -> str:
 
 
 def citation_coverage(answer: str) -> float | None:
-    """Share of statements (sentences, bullets, table rows aside) that carry at least one citation marker."""
-    statements = [
-        part.strip()
-        for line in answer.splitlines()
-        if line.strip() and not _HEADING_OR_RULE.match(line)
-        for part in re.split(r"(?<=[.!?])\s+", line)
-        if len(part.strip()) > 20
-    ]
-    if not statements:
+    """Share of the answer's statements that carry at least one citation marker.
+
+    Statements are sentences, list items and table data rows: the units the answer prompt cites. Not counted, as
+    the prompt leaves them uncited: headings, bold label lines, lead-ins ending in ':', table header rows and
+    values marked as calculated (AI_GENERATED_MARKER) with no source marker.
+    """
+    # Keep trailing citations with their sentence when splitting; never change the delivered answer.
+    lines = _CITATION_AFTER_SENTENCE.sub(r" \2\1 ", answer).splitlines()
+    statements: list[str] = []
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("|"):
+            header = index + 1 < len(lines) and _TABLE_RULE.match(lines[index + 1])
+            if not (header or _TABLE_RULE.match(line)):
+                statements.append(line)
+            continue
+        if _HEADING_OR_RULE.match(line) or (_LABEL_ONLY.match(line) and not _CITATION_MARKER.search(line)):
+            continue
+        statements += [
+            part for part in re.split(r"(?<=[.!?])\s+", line.strip()) if len(part) > 20 and not part.endswith(":")
+        ]
+    counted = [part for part in statements if _CITATION_MARKER.search(part) or AI_GENERATED_MARKER not in part]
+    if not counted:
         return None
-    return round(sum(bool(_CITATION_MARKER.search(part)) for part in statements) / len(statements), 3)
+    return round(sum(bool(_CITATION_MARKER.search(part)) for part in counted) / len(counted), 3)
 
 
 def query_signals(final_state: dict[str, Any]) -> dict[str, Any]:
@@ -233,7 +252,7 @@ def query_signals(final_state: dict[str, Any]) -> dict[str, Any]:
         Attr.MAP_REDUCE_COUNT: sum(record.map_reduced for record in records)
         + int(final_state.get("evidence_map_reductions") or 0),
         Attr.CITATION_COUNT: len(final_state.get("citations") or []),
-        Attr.CITATION_COVERAGE: citation_coverage(answer) if final_state.get("citations") else None,
+        Attr.CITATION_COVERAGE: citation_coverage(answer),
         Attr.GUARDRAIL_TRIGGERED: intent == INTENT_UNSAFE or bool(verdict is not None and verdict.guardrail_issues),
         Attr.OUT_OF_SCOPE: intent == INTENT_OUT_OF_SCOPE,
     }

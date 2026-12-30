@@ -56,6 +56,20 @@ INVALID_ACCOUNT_IDS_KEY = "invalidAccountIds"
 # Tool text can point to one of its sources with this token; the output reducer replaces it with the [sourceN] marker.
 SOURCE_REF_TOKEN = "[[ref:{source_id}]]"
 
+# The label the final answer writes after every value the model calculated itself (app/prompts/final_agent.py),
+# one space after the value. Not <sup>: Unique's chat keeps <sup> for citation numbers and hides anything else.
+# TO SWITCH: point AI_GENERATED_MARKER at another style below, or write a new one here.
+# Special characters are written as \u escapes: the same text at run time, but plain ASCII, so copying or merging
+# the file by hand cannot garble them. Emoji above \uFFFF take 8 digits: "\U0001F916" is the robot face.
+AI_GENERATED_INLINE_CODE = "`AI Generated`"  # a highlighted chip; its colours come from Unique's theme
+# ᴬᴵ ᴳᵉⁿᵉʳᵃᵗᵉᵈ: Unicode superscript letters, no HTML
+AI_GENERATED_SUPERSCRIPT = "\u1d2c\u1d35 \u1d33\u1d49\u207f\u1d49\u02b3\u1d43\u1d57\u1d49\u1d48"
+# More styles to try: uncomment one and point AI_GENERATED_MARKER at it.
+# AI_GENERATED_EMOJI = "\u2728 AI Generated"  # ✨ AI Generated: the emoji brings its own colour
+# AI_GENERATED_EMOJI_CHIP = "`\u2728 AI Generated`"  # the same inside the chip
+AI_GENERATED_COLOURED = '<span style="color:#7c3aed;font-style:italic">\u2728 AI Generated</span>'  # shows only if Unique allows inline styles
+AI_GENERATED_MARKER = AI_GENERATED_INLINE_CODE
+
 # ---------------------------------------------------------------------------
 # Citations: what a tool call tells the RM about itself
 # ---------------------------------------------------------------------------
@@ -68,7 +82,8 @@ CITATION_FIELDS = (
                 "portfolioid", "portfolioids", "portfolionumber",
             )
         },
-        templates=("{v}",),
+        templates=("Account ids: {v}",),
+        title_templates=("Account ids: {v}",),
         in_title=True,
     ),
     CitationField(
@@ -78,29 +93,42 @@ CITATION_FIELDS = (
             "end": ("todate", "dateto", "enddate", "periodend", "to", "end", "until"),
         },
         templates=("{start} to {end}", "from {start}", "until {end}"),
-        title_templates=("{start}→{end}", "from {start}", "until {end}"),
+        title_templates=("{start} to {end}", "from {start}", "until {end}"),
         kind="date",
         in_title=True,
     ),
     CitationField(
         label="As of",
         slots={"v": ("asofdate", "asof", "valuationdate", "referencedate", "reportingdate", "positiondate")},
-        templates=("{v}",),
+        templates=("as of {v}",),
         title_templates=("as of {v}",),
         kind="date",
         in_title=True,
     ),
     CitationField(
+        label="Currency",
+        slots={
+            "v": (
+                "currency", "currencycode",
+            )
+        },
+        templates=("in {v}",),
+        title_templates=("in {v}",),
+        in_title=True,
+    ),
+    CitationField(
         label="Limit",
         slots={"v": ("limit", "top", "count", "pagesize", "maxresults", "maxrecords", "first", "take")},
-        templates=("{v}",),
+        templates=("Up to {v}",),
+        title_templates=("Up to {v}",),
         kind="number",
+        in_title=True,
     ),
 )
 """Fields a tool call's citation shows the RM, in display order.
 
 A citation must say which call produced a figure: the tool, plus what sets this call apart (account, period,
-limit). Tools come from the MCP servers each turn, so no tool is named here. A field is shown if the call can
+currency, limit). Tools come from the MCP servers each turn, so no tool is named here. A field is shown if the call can
 fill it, otherwise skipped. Resolver: app/services/call_descriptor.py.
 
 A value is taken from, in order:
@@ -122,9 +150,9 @@ Any *required* schema argument not claimed by a field above is added automatical
 Add an entry here only for a non-required value, or to control a label, order, format or title placement.
 
 Example (performance tool, one account, one quarter):
-    title    Performance — ACC-10023 · 2025-01-01→2025-03-31 · as of 2025-03-31
+    title    Performance — ACC-10023 · 2025-01-01→2025-03-31 · as of 2025-03-31 · in USD · limit 10
     details  Tool: Performance (Portfolio Analytics) · Account: ACC-10023 ·
-             Period: 2025-01-01 to 2025-03-31 · As of: 2025-03-31 · Limit: 10
+             Period: 2025-01-01 to 2025-03-31 · As of: 2025-03-31 · Currency: USD · Limit: 10
 """
 
 # ---------------------------------------------------------------------------

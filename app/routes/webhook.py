@@ -54,7 +54,7 @@ from app.graph.step_text import (
 )
 from app.services.llm_router import use_primary_model
 from app.services.llm_unique import use_unique_identity
-from app.tools.mcp.catalog import catalog_summary
+from app.tools.mcp.catalog import catalog_summary, tag_tools
 from app.utils.logger import logger, preview
 
 router = APIRouter(tags=["Agent"])
@@ -301,7 +301,7 @@ async def relationship_manager_webhook(request: Request) -> JSONResponse:
     )
     metadata = _build_webhook_metadata(ctx)
     model = _requested_model(payload)
-    mcp_servers = payload.mcpServers
+    mcp_servers = tag_tools(payload.mcpServers, payload.configuration)
 
     logger.info(
         "[WEBHOOK] accepted event=%s event_id=%s chat_id=%s user_id=%s user_name=%s model=%s mcp_servers=%s "

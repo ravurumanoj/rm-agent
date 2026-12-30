@@ -110,7 +110,7 @@ class ReActConfig:
     ) = None
     on_tool_result: Callable[[Any, "ToolCallRecord"], None] | None = None
     on_retry: Callable[[int, BaseException, float], None] | None = None
-    # Optional hook to shrink large tool results before they enter the conversation:
+    # Optional hook to shrink accumulated tool results before the next reasoning/summary call:
     # reduce_observations(executed_calls, conversation_chars) -> executed_calls (same order).
     reduce_observations: Callable[[list[Any], int], Awaitable[list[Any]]] | None = None
     # Optional hook to inspect a step's results and amend them before the model sees them:

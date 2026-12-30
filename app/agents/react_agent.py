@@ -15,6 +15,7 @@ from app.agents.formatting import format_client_emails, format_entities, format_
 from app.agents.orchestrator.context import neutralize_delimiters
 from app.components.react import ReActConfig, ReActRunner
 from app.components.react.models import ToolCallRecord
+from app.components.react.tool_executor import ExecutedCall
 from app.components.resilience import AUTH_REQUIRED, connector_not_connected_message
 from app.config import settings
 from app.constants import (
@@ -25,6 +26,8 @@ from app.constants import (
     AGENT_TERMINATED_NO_TOOLS,
     AGENT_TO_NODE,
 )
+from app.graph.step_text import retrieved_tokens, volume_phrase
+from app.observability import Attr, record_current_retry, start_agent_span, start_tool_span
 from app.prompts.react import (
     AGENT_TASK_USER_TEMPLATE,
     CLIENT_EMAILS_BLOCK_TEMPLATE,
@@ -36,10 +39,10 @@ from app.prompts.react import (
 )
 from app.schemas.agent_io import AgentResult, AgentTask
 from app.schemas.hitl import HitlAnswer
-from app.observability import Attr, record_current_retry, start_agent_span, start_tool_span
 from app.services.access_review import make_reviewer
-from app.services.map_reduce import agent_goal, consolidate_agent_outputs, reduce_large_observations
+from app.services.map_reduce import agent_goal, reduce_large_observations
 from app.services.observability import agent_span_input, record_agent_result, record_tool_call
+from app.services.unique_chat import STEP_COMPLETED, current_step_logger
 from app.tools.base import ToolProvider
 from app.utils.logger import logger, preview
 
@@ -126,7 +129,7 @@ class ReActAgent(BaseAgent):
         ]
         return resolved.tools, resolved.guidance, records
 
-    def _run_config(self, task: AgentTask, hitl: list[HitlAnswer]) -> ReActConfig:
+    def _run_config(self, task: AgentTask, hitl: list[HitlAnswer], analysis_key: str) -> ReActConfig:
         """Per-run config: both hooks are per-run, one needing this task's goal and one this run's answers."""
         overrides: dict[str, Any] = {}
         if settings.MAP_REDUCE_ENABLED:
@@ -136,9 +139,22 @@ class ReActAgent(BaseAgent):
                 goal=agent_goal(task.objective, task.rm_message),
                 context=format_entities(task.entities),
             )
-        if self.agent_id == AGENT_PORTFOLIO:
-            # Only this agent fetches per-account data, so it is the only one a source refuses part of.
-            overrides["on_tool_results"] = make_reviewer(hitl)
+        reviewer = make_reviewer(hitl) if self.agent_id == AGENT_PORTFOLIO else None
+
+        async def on_tool_results(executed: list[ExecutedCall]) -> list[ExecutedCall]:
+            steps = current_step_logger.get()
+            tokens = retrieved_tokens(item.record for item in executed if item.record is not None)
+            if steps and tokens:
+                text = f"Received {volume_phrase(tokens)} of information; analysing it for your question"
+                if analysis_key not in steps.running():
+                    await steps.start(analysis_key, text)
+                else:
+                    await steps.note(
+                        analysis_key, f"Received a further {volume_phrase(tokens)} of information", status=STEP_COMPLETED
+                    )
+            return await reviewer(executed) if reviewer else executed
+
+        overrides["on_tool_results"] = on_tool_results
         return replace(self._config, **overrides) if overrides else self._config
 
     async def run(self, task: AgentTask) -> AgentResult:
@@ -147,6 +163,9 @@ class ReActAgent(BaseAgent):
         # Anything settled with the RM mid-run. An agent only ever sees its own task, so this is how a decision
         # taken inside the loop reaches the rest of the turn: on the result.
         hitl: list[HitlAnswer] = []
+        analysis_key = f"{self.agent_id}.analysis.{task.stage}.{task.attempt}"
+        steps = current_step_logger.get()
+        analysis_failed = True
         user_prompt = self.build_user_prompt(task)
         logger.debug(
             "[%s] run_input attempt=%s portfolio_ids=%s objective=%s user_prompt=%s",
@@ -181,9 +200,10 @@ class ReActAgent(BaseAgent):
                     self.llm,
                     tools,
                     system_prompt=system_prompt,
-                    config=self._run_config(task, hitl),
+                    config=self._run_config(task, hitl, analysis_key),
                 )
                 outcome = await runner.run(user_prompt)
+                analysis_failed = bool(outcome.error)
             except Exception as exc:  # an agent crash degrades to an error result instead of aborting the graph
                 logger.exception(
                     "[%s] run_crashed attempt=%s duration_ms=%s objective=%s",
@@ -195,6 +215,13 @@ class ReActAgent(BaseAgent):
                 result.hitl = hitl  # a crash after the RM answered must not lose what they decided
                 record_agent_result(span, result, exc=exc)
                 return result
+            finally:
+                if steps and analysis_key in steps.running():
+                    await steps.finish(
+                        analysis_key,
+                        failed=analysis_failed,
+                        text="Analysis couldn't be completed" if analysis_failed else "Completed analysing the retrieved information",
+                    )
 
             result = build_agent_result(
                 task,
@@ -207,17 +234,6 @@ class ReActAgent(BaseAgent):
             )
             result.hitl = hitl
             result.available_tools = [tool.name for tool in tools]
-            if settings.MAP_REDUCE_ENABLED:
-                # Level 1.5: each step's results passed level 1 on their own, but together they can still be
-                # over the trigger. Done here, inside the agent, so the agents of a stage condense their own
-                # results side by side instead of leaving it all to the one node that follows them.
-                result, _ = await consolidate_agent_outputs(
-                    result,
-                    llm=self.llm,
-                    resolved_query=task.rm_message or task.objective,
-                    objective=task.objective,
-                    context=format_entities(task.entities),
-                )
             record_agent_result(span, result, tool_latency_ms=outcome.tool_latency_ms)
 
         failed = [record.tool_name for record in result.tool_calls if not record.succeeded]

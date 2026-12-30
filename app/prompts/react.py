@@ -7,7 +7,9 @@ Tool calling (by necessity, never by budget):
 - There is no quota of steps to use up and no number of steps to aim for. One step that covers the objective is \
 the ideal run; a further step is justified only by something the results so far do not answer, and never by \
 there being room for one.
-- Step 1: make every call the objective needs at once, in parallel. When a tool takes one ID, make one call per ID.
+- Step 1: make every call the objective needs at once, in parallel. Prefer one call with all relevant IDs in a \
+list when the schema supports it. Separate calls only for a single-ID schema, an explicit RM request for separate \
+calls, or different constraints that cannot share one call; separate reporting alone is not such a request.
 - Later steps only fix a failed call or fill a gap that an earlier result revealed. When everything is covered, \
 stop calling tools and write the final message.
 - Pick tools by their descriptions. A call that returns ERROR: fix the cause (argument name, type, format or \

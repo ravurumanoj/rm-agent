@@ -2,12 +2,12 @@
 
 Three checks, each on what the one before it left, so nothing large is carried any further than it has to be:
 
-* Level 1, one tool result (reduce_large_observations): as each step's results come back, a result too large on
-  its own — or a step that would fill the agent's share of the context window — is consolidated before it enters
-  the agent's conversation. The results that need it are consolidated together.
-* Level 1.5, one agent's results (consolidate_agent_outputs): when the agent's run is over, its results together
-  may still be too large even though each one passed level 1. It runs inside the agent, so agents in the same
-  stage do this at the same time instead of leaving it all to the one node that comes after them.
+* Levels 1 and 1.5 (reduce_large_observations): as each step's results come back, a result too large on its own,
+  accumulated results above the trigger, or results that would fill the agent's share of the context window are
+  consolidated before the next reasoning or summary call. The results that need it are consolidated together.
+  Each is traced as step.map_reduce_tool_output when one result is too large or the context is filling, and as
+  step.map_reduce_agent_output when only the combined size is over the trigger (the names dashboards filter on).
+  consolidate_agent_outputs remains available for callers with an already-built agent result.
 * Level 2, the merged evidence (consolidate_tool_outputs): once every agent has run, the largest tool outputs
   are consolidated for the RM's question (never the firm's document answers) until the evidence fits, and the
   evidence is rendered again from them.
@@ -43,7 +43,7 @@ from app.observability import (
 from app.utils.logger import logger
 
 LEVEL_AGENT = "agent"  # one tool result, inside the agent's loop
-LEVEL_AGENT_TOTAL = "agent_total"  # one agent's results together, once its run is over
+LEVEL_AGENT_TOTAL = "agent_total"  # one agent's results together, when only their combined size is over the trigger
 LEVEL_EVIDENCE = "evidence"  # the merged evidence of every agent
 
 # One step span per reduction, named after what it condenses.
@@ -150,9 +150,9 @@ async def traced_reduce(
 async def reduce_large_observations(
     executed: list[ExecutedCall], conversation_chars: int, *, llm: Any, goal: str, context: str
 ) -> list[ExecutedCall]:
-    """Shrink this step's tool results, largest first, while one is too large or the run's context is filling.
+    """Shrink accumulated tool results before reasoning, while one or their total is too large.
 
-    "Filling": the conversation so far plus this step's results exceed MAP_REDUCE_AGENT_CONTEXT_SHARE of the
+    "Filling": the conversation plus accumulated results exceed MAP_REDUCE_AGENT_CONTEXT_SHARE of the
     window. Results under MAP_REDUCE_MIN_TOKENS are never touched.
 
     The results that need it are chosen first and then consolidated together, not one after another: a step that
@@ -167,36 +167,44 @@ async def reduce_large_observations(
         if item.record is not None and item.record.output is not None and not item.record.no_data
     }
     used = int(conversation_chars / summarizer.config.chars_per_token) + sum(sizes.values())
+    total = sum(sizes.values())
 
-    # Picked before anything runs, largest first, each one assumed to shrink to nothing: the smallest set whose
-    # removal would bring the step back inside the budget.
-    targets: list[int] = []
-    room = used
-    for index in sorted(sizes, key=sizes.get, reverse=True):
-        size = sizes[index]
-        if size < settings.MAP_REDUCE_MIN_TOKENS or (size <= summarizer.config.trigger_tokens and room <= budget):
-            break
-        targets.append(index)
-        room -= size
-    if not targets:
-        return executed
-
-    logger.info(
-        "[MAP_REDUCE] level=agent step_results=%s consolidating=%s tokens=%s budget=%s",
-        len(sizes), [executed[index].record.tool_name for index in targets], used, budget,
-    )
-    reduced = await asyncio.gather(
-        *(
-            traced_reduce(
-                summarizer, executed[index].record.output.content, goal=goal, context=context,
-                level=LEVEL_AGENT, target=executed[index].record.tool_name,
-            )
-            for index in targets
-        )
-    )
     result = list(executed)
-    for index, outcome in zip(targets, reduced):
-        result[index] = _replace_output(executed[index], outcome)
+    while sizes:
+        targets: list[tuple[int, str]] = []
+        room, total_room = used, total
+        for index in sorted(sizes, key=sizes.__getitem__, reverse=True):
+            size = sizes[index]
+            if size < settings.MAP_REDUCE_MIN_TOKENS or (
+                size <= summarizer.config.trigger_tokens
+                and room <= budget
+                and total_room <= summarizer.config.trigger_tokens
+            ):
+                break
+            too_large = size > summarizer.config.trigger_tokens or room > budget
+            targets.append((index, LEVEL_AGENT if too_large else LEVEL_AGENT_TOTAL))
+            room -= size
+            total_room -= size
+        if not targets:
+            break
+        logger.info(
+            "[MAP_REDUCE] level=agent step_results=%s consolidating=%s tokens=%s budget=%s",
+            len(sizes), [executed[index].record.tool_name for index, _ in targets], used, budget,
+        )
+        reduced = await asyncio.gather(
+            *(
+                traced_reduce(
+                    summarizer, executed[index].record.output.content, goal=goal, context=context,
+                    level=level, target=executed[index].record.tool_name,
+                )
+                for index, level in targets
+            )
+        )
+        for (index, _), outcome in zip(targets, reduced):
+            result[index] = _replace_output(executed[index], outcome)
+            saved = sizes.pop(index) - summarizer.tokens(result[index].observation)
+            used -= saved
+            total -= saved
     return result
 
 
@@ -231,13 +239,16 @@ def _replace_output(item: ExecutedCall, reduced: MapReduceResult) -> ExecutedCal
             "output": ToolOutput(
                 content=reduced.text, sources=output.sources, access_validation=output.access_validation
             ),
-            "reduced_from_tokens": reduced.input_tokens,
-            "map_reduced": reduced.reduced,
+            "reduced_from_tokens": item.record.reduced_from_tokens or reduced.input_tokens,
+            "map_reduced": item.record.map_reduced or reduced.reduced,
         }
     )
     titles = "; ".join(source.title or source.source_id for source in output.sources)
-    observation = f"{reduced.text}\n(sources: {titles})" if titles else reduced.text
-    return ExecutedCall(item.call_id, observation, record)
+    source_line = f"\n(sources: {titles})" if titles else ""
+    # Keep a note appended after the tool's own text, such as the RM's access decision (app/services/access_review.py).
+    base = output.content + source_line
+    note = item.observation[len(base):] if item.observation.startswith(base) else ""
+    return ExecutedCall(item.call_id, reduced.text + source_line + note, record)
 
 
 # --- level 2: the tool outputs behind the evidence, once all agents ran -------------------------------------------
@@ -366,10 +377,8 @@ async def consolidate_agent_outputs(
 ) -> tuple[AgentResult, int]:
     """Consolidate one agent's results, once its run is over, if together they are over the trigger.
 
-    Level 1 only ever sees one step's results, so an agent can finish well over the trigger without any single
-    result being large enough to have been consolidated. Catching that here, rather than leaving it all to the
-    evidence step, is also the cheaper place for it: agents of a stage run in parallel, so each one condenses its
-    own results at the same time as the others, while the evidence step is one node that everything waits for.
+    The ReAct loop now checks accumulated results before reasoning. This helper remains available for callers
+    with an already-built AgentResult and applies the same per-agent threshold without changing that result.
 
     Returns (result, reductions); the input result is never modified. Never raises — a failed consolidation
     leaves the results as they are and the evidence step still has its own go at them.
