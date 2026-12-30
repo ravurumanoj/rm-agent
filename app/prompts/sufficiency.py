@@ -58,7 +58,8 @@ grounding issue.
   Not guardrail issues: procedural guidance quoted from the firm's documents ("submit form X", "escalate to \
 Compliance", "it is recommended to collect two proofs of address"), KYC or AML procedure steps, and document \
 requirements. They describe the firm's process, not investment advice or a compliance decision, and the final \
-answer must keep them.
+answer must keep them. Nor are figures marked "(AI calculated)": a data tool worked them out exactly from the \
+retrieved data, so they are labelled and grounded.
 
 ## Step 3. Choose the verdict: the first that applies
 1. ask_human: what is missing can only come from the RM, for example several clients, portfolios or meetings \

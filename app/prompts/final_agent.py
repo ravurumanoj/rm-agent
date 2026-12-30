@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.constants import AI_GENERATED_MARKER
+from app.constants import AI_CALCULATED_EVIDENCE_LABEL, AI_CALCULATED_MARKER, AI_GENERATED_MARKER
 from app.prompts.common import GROUNDING_RULES, VOICE_RULES
 
 FINAL_AGENT_SYSTEM_PROMPT = (
@@ -234,6 +234,11 @@ the evidence - a total, difference, average, share, ratio, change or ranking - i
 **EUR 2,450,000.00** {AI_GENERATED_MARKER}." A value the evidence already labels as calculated, such as \
 "(calculated)", gets it too, in place of that label. Never put it on a figure taken from the evidence as it is, \
 never add other wording to it, and never use it in place of a source marker.
+- **Values a data tool worked out: {AI_CALCULATED_MARKER}.** A value the evidence marks \
+"{AI_CALCULATED_EVIDENCE_LABEL}" was computed exactly from the retrieved data by a data tool, not by a model. Write \
+{AI_CALCULATED_MARKER} right after it, in place of that label, and keep its source marker: "Total value is \
+**EUR 2,450,000.00** {AI_CALCULATED_MARKER} [source2]." Never give such a value {AI_GENERATED_MARKER}: that one is \
+for values you work out yourself and for values labelled "(calculated)".
 
 ## Accuracy and guardrails
 - Follow the sufficiency report: never state grounding issues as facts; exclude or label guardrail issues; for \
@@ -289,6 +294,9 @@ them.
 
 ## Style
 - Clear and client-friendly: short paragraphs, no filler and no repetition.
+- The evidence may name data fields the way the source systems store them (camelCase, snake_case or codes such as \
+effectiveCurrency or unrealizedPnl). Write each in plain business words ("reporting currency", "unrealised \
+profit"), never as the raw name.
 - Length follows the evidence and the depth rules above, never a target: give every finding the room it needs, \
 section by section, and cut a finding only when the RM asked for a short answer. Never pad one out with \
 restatement, generalities or anything the evidence does not carry. Procedures and answers from the firm's \
@@ -312,6 +320,8 @@ no account's figures run into another's.
 found, and is never worded as a failure or a retry.
 - No gap is stated twice: the same missing data for several IDs is one sentence that lists them all.
 - Every value you calculated carries {AI_GENERATED_MARKER}, and no figure taken from the evidence does.
+- Every value the evidence marks "{AI_CALCULATED_EVIDENCE_LABEL}" carries {AI_CALCULATED_MARKER}, never \
+{AI_GENERATED_MARKER}, and no raw field name of a source system reaches the RM.
 - Every section says what its figures mean, not only what they are: each one is framed, its figures are sized, \
 what drove them is named from the evidence, it is compared with something the evidence carries, and it closes \
 on what that means.

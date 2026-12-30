@@ -17,6 +17,7 @@ from app.components.react.models import ToolCallRecord
 from app.config import settings
 from app.constants import (
     AGENT_STATUS_ERROR,
+    AI_CALCULATED_MARKER,
     AI_GENERATED_MARKER,
     INTENT_OUT_OF_SCOPE,
     INTENT_UNSAFE,
@@ -208,7 +209,7 @@ def citation_coverage(answer: str) -> float | None:
 
     Statements are sentences, list items and table data rows: the units the answer prompt cites. Not counted, as
     the prompt leaves them uncited: headings, bold label lines, lead-ins ending in ':', table header rows and
-    values marked as calculated (AI_GENERATED_MARKER) with no source marker.
+    values marked as calculated (AI_GENERATED_MARKER, AI_CALCULATED_MARKER) with no source marker.
     """
     # Keep trailing citations with their sentence when splitting; never change the delivered answer.
     lines = _CITATION_AFTER_SENTENCE.sub(r" \2\1 ", answer).splitlines()
@@ -224,7 +225,10 @@ def citation_coverage(answer: str) -> float | None:
         statements += [
             part for part in re.split(r"(?<=[.!?])\s+", line.strip()) if len(part) > 20 and not part.endswith(":")
         ]
-    counted = [part for part in statements if _CITATION_MARKER.search(part) or AI_GENERATED_MARKER not in part]
+    counted = [
+        part for part in statements
+        if _CITATION_MARKER.search(part) or (AI_GENERATED_MARKER not in part and AI_CALCULATED_MARKER not in part)
+    ]
     if not counted:
         return None
     return round(sum(bool(_CITATION_MARKER.search(part)) for part in counted) / len(counted), 3)

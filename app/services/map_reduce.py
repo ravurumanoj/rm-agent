@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from app.components.map_reduce import MapReduceConfig, MapReduceResult, MapReduceSummarizer
 from app.components.react.models import ToolOutput
@@ -148,7 +148,13 @@ async def traced_reduce(
 
 
 async def reduce_large_observations(
-    executed: list[ExecutedCall], conversation_chars: int, *, llm: Any, goal: str, context: str
+    executed: list[ExecutedCall],
+    conversation_chars: int,
+    *,
+    llm: Any,
+    goal: str,
+    context: str,
+    reduce_targets: Callable[..., Awaitable[dict[int, MapReduceResult]]] | None = None,
 ) -> list[ExecutedCall]:
     """Shrink accumulated tool results before reasoning, while one or their total is too large.
 
@@ -158,8 +164,20 @@ async def reduce_large_observations(
     The results that need it are chosen first and then consolidated together, not one after another: a step that
     brings back three large results is the normal case, and reducing them in turn made the agent wait for the sum
     of three map-reduces when they could have run at once.
+
+    reduce_targets(executed, targets, candidates, map_reduce), when given, condenses results instead (the JSON agent,
+    app/services/json_agent_reducer.py): it is asked once even when no result is too large, may also take the other
+    candidates (results not condensed yet), calls map_reduce(index, level) for any target it leaves, and returns
+    {index: result}.
     """
     summarizer = build_summarizer(llm)
+
+    def map_reduce(index: int, level: str) -> Awaitable[MapReduceResult]:
+        return traced_reduce(
+            summarizer, executed[index].record.output.content, goal=goal, context=context,
+            level=level, target=executed[index].record.tool_name,
+        )
+
     budget = int(settings.MAP_REDUCE_CONTEXT_WINDOW_TOKENS * settings.MAP_REDUCE_AGENT_CONTEXT_SHARE)
     sizes = {
         index: summarizer.tokens(item.observation)
@@ -170,6 +188,7 @@ async def reduce_large_observations(
     total = sum(sizes.values())
 
     result = list(executed)
+    asked = False  # the hook is asked once even with no target: it may run on every step (JSON_AGENT_TRIGGER)
     while sizes:
         targets: list[tuple[int, str]] = []
         room, total_room = used, total
@@ -185,22 +204,23 @@ async def reduce_large_observations(
             targets.append((index, LEVEL_AGENT if too_large else LEVEL_AGENT_TOTAL))
             room -= size
             total_room -= size
-        if not targets:
+        if not targets and (reduce_targets is None or asked):
             break
-        logger.info(
-            "[MAP_REDUCE] level=agent step_results=%s consolidating=%s tokens=%s budget=%s",
-            len(sizes), [executed[index].record.tool_name for index, _ in targets], used, budget,
-        )
-        reduced = await asyncio.gather(
-            *(
-                traced_reduce(
-                    summarizer, executed[index].record.output.content, goal=goal, context=context,
-                    level=level, target=executed[index].record.tool_name,
-                )
-                for index, level in targets
+        asked = True
+        if targets:
+            logger.info(
+                "[MAP_REDUCE] level=agent step_results=%s consolidating=%s tokens=%s budget=%s json_agent=%s",
+                len(sizes), [executed[index].record.tool_name for index, _ in targets], used, budget,
+                reduce_targets is not None,
             )
-        )
-        for (index, _), outcome in zip(targets, reduced):
+        if reduce_targets is not None:
+            reduced = await reduce_targets(executed, targets, list(sizes), map_reduce)
+        else:
+            outcomes = await asyncio.gather(*(map_reduce(index, level) for index, level in targets))
+            reduced = {index: outcome for (index, _), outcome in zip(targets, outcomes)}
+        if not reduced:
+            break
+        for index, outcome in reduced.items():
             result[index] = _replace_output(executed[index], outcome)
             saved = sizes.pop(index) - summarizer.tokens(result[index].observation)
             used -= saved

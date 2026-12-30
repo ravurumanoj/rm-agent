@@ -261,6 +261,9 @@ class Settings(BaseSettings):
     MAP_REDUCE_MAX_PARALLEL: int = 4
     MAP_REDUCE_MAX_DEPTH: int = 3
     MAP_REDUCE_CHARS_PER_TOKEN: float = 3.5
+    # The JSON agent condenses the portfolio agent's large tool results instead of map-reduce, which stays its
+    # fallback. Needs MAP_REDUCE_ENABLED. Input mode: app/constants.py; settings: app/services/json_agent_reducer.py.
+    JSON_AGENT_ENABLED: bool = True
 
     @property
     def LOG_PAYLOAD_FULL(self) -> bool:
