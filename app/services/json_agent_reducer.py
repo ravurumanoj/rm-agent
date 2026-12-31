@@ -1,12 +1,14 @@
-"""The JSON agent in place of map-reduce for the portfolio agent's tool results.
+"""The JSON agent in place of map-reduce for the portfolio agent's large tool results.
 
-reduce_large_observations (app/services/map_reduce.py) still finds the results that are too large; this hook hands
-results to the JSON agent (app/tools/json_tool), which answers the task from their raw JSON with tools and works
-every figure out in Python. It is traced and logged as the map-reduce step it replaces (step.map_reduce_*,
-[MAP_REDUCE]) with app.map_reduce.json_agent_used set. Map-reduce takes over for a too-large result that is not JSON,
-when too little time is left, and when a run fails or ends without an answer.
+reduce_with_json_agent is the portfolio agent's reduce_observations (app/components/react/runner.py) when
+JSON_AGENT_ENABLED is on, instead of map-reduce's reduce_large_observations. After each step's tool calls it gives
+the results that are too large to the JSON agent (app/tools/json_tool) whole, never cut into chunks: the agent reads
+the raw JSON with its own tools and works every figure out in Python. Its answer replaces those results, so the
+agent's next step, its summary and every later node read it. Traced and logged as the map-reduce step it replaces
+(step.map_reduce_*, [MAP_REDUCE]) with app.map_reduce.json_agent_used set, its LLM and tool calls traced in full.
 
-On/off: JSON_AGENT_ENABLED (app/config.py). When it runs and what it gets: JSON_AGENT_TRIGGER and
+Map-reduce runs only for a large result that is not JSON, or one the JSON agent fails on completely
+(JSON_AGENT_FALLBACK_TO_MAP_REDUCE). Switches: JSON_AGENT_ENABLED (app/config.py), JSON_AGENT_TRIGGER and
 JSON_AGENT_INPUT_MODE (app/constants.py). The agent's own settings, its prompt and the log detail are below.
 """
 
@@ -20,6 +22,7 @@ import time
 from datetime import datetime
 from typing import Any, Awaitable, Callable
 
+from app.agents.formatting import format_entities
 from app.components.llm_call_context import llm_call
 from app.components.map_reduce import MapReduceResult
 from app.components.map_reduce.chunking import estimate_tokens
@@ -28,26 +31,35 @@ from app.components.resilience import ErrorKind, classify_error, status_code_of
 from app.config import settings
 from app.constants import (
     AI_CALCULATED_EVIDENCE_LABEL,
+    JSON_AGENT_FALLBACK_TO_MAP_REDUCE,
     JSON_AGENT_INPUT_MODE,
     JSON_AGENT_INPUT_MODE_PER_TOOL,
     JSON_AGENT_TRIGGER,
     JSON_AGENT_TRIGGER_ALWAYS,
-    MAP_REDUCE_BUDGET_RESERVE_SECONDS,
     SOURCE_REF_TOKEN,
 )
 from app.observability import (
     SpanKind,
     SpanName,
     content_value,
-    quiet_llm_spans,
     record_failure,
     record_output,
+    record_tool_result,
     set_attributes,
     start_span,
+    start_tool_span,
     track_token_usage,
 )
 from app.schemas.agent_io import AgentTask
-from app.services.map_reduce import _STEP_NAMES, LEVEL_AGENT, LEVEL_AGENT_TOTAL
+from app.services.map_reduce import (
+    _STEP_NAMES,
+    LEVEL_AGENT,
+    LEVEL_AGENT_TOTAL,
+    _replace_output,
+    agent_goal,
+    build_summarizer,
+    traced_reduce,
+)
 from app.tools.json_tool import json_agent_data
 from app.tools.json_tool.json_agent_core import (
     _WRITTEN_NUMBER_RE,
@@ -69,8 +81,10 @@ JSON_AGENT_CONFIG = JsonAgentConfig(
     max_parallel_tool_calls=5,  # Python tool calls run together from one reply
     max_tool_result_tokens=6000,  # a larger tool result is paged, never cut silently
     answer_style="detailed",  # "brief" is faster; "detailed" gives the final answer more to work with
-    context_budget_tokens=50_000,  # the run's working context; condensed once past compaction_trigger_tokens
-    compaction_trigger_tokens=40_000,
+    # The run's working context. Kept high so its history is not split into chunks and condensed (the agent's own
+    # map-reduce) unless it really nears the model's window.
+    context_budget_tokens=90_000,
+    compaction_trigger_tokens=80_000,
     max_tool_errors_total=6,  # tool errors before the answer is forced
     llm_retries=5,  # retries of each LLM call on a temporary error (timeout, 429, 5xx)
     max_concurrent_llm_calls=5,  # LLM calls in flight at once, over all runs of one reduction
@@ -81,8 +95,11 @@ JSON_AGENT_CONFIG = JsonAgentConfig(
 )
 JSON_AGENT_MODE = "single"  # one agent per run; "auto" lets it split the work across sub-agents (more calls and time)
 JSON_AGENT_MAX_PARALLEL_RUNS = 5  # per_tool input mode: runs at the same time
-JSON_AGENT_MAX_SECONDS = 240.0  # longest run; the node's deadline (less the map-reduce reserve) usually leaves less
-JSON_AGENT_MIN_SECONDS = 30.0  # with less time left than this, map-reduce is used instead
+JSON_AGENT_MAX_SECONDS = 240.0  # longest run; the node's deadline, less the reserve below, usually leaves less
+JSON_AGENT_MIN_SECONDS = 30.0  # with less time left than this the run is not started (see the fallback switch)
+# Kept back from the node's deadline for the portfolio agent's own next LLM call after the run: its next step or its
+# summary, which reads the JSON agent's answer. Too little here and that call times out, and the answer is never used.
+JSON_AGENT_RESERVE_SECONDS = 45.0
 # True: each run's steps, tool calls, LLM calls, errors, warnings and citations go to the app log as [JSON_AGENT_*]
 # lines. The agent's own verbose printout goes to the console, never to the app log, so it is not used.
 JSON_AGENT_VERBOSE = True
@@ -132,58 +149,107 @@ _FIGURE_RE = re.compile(rf"({_WRITTEN_NUMBER_RE.pattern})(%?)", re.IGNORECASE)
 _HOW_SUFFIX_RE = re.compile(r"\s*\([a-z_]+, [RD]\d+\)$")  # the "(aggregate, R3)" a citation note ends with
 
 
-def make_json_agent_reducer(task: AgentTask, llm: Any) -> Callable[..., Awaitable[dict[int, MapReduceResult]]]:
-    """The reduce_targets hook of reduce_large_observations for one agent run.
+async def reduce_with_json_agent(
+    executed: list[ExecutedCall], conversation_chars: int, *, task: AgentTask, llm: Any
+) -> list[ExecutedCall]:
+    """The portfolio agent's reduce_observations with JSON_AGENT_ENABLED on, in place of reduce_large_observations.
 
-    targets: the results the size check found too large; candidates: every result not condensed yet. Which of them
-    go to the JSON agent follows JSON_AGENT_TRIGGER and JSON_AGENT_INPUT_MODE (app/constants.py); a target it does
-    not answer goes to map_reduce(index, level). Returns {index: result} for what it condensed.
+    Called after each step's tool calls with every result so far, in the same order; returns them with the large
+    ones replaced by the JSON agent's answer. When it runs and on what: JSON_AGENT_TRIGGER and JSON_AGENT_INPUT_MODE.
+    A result condensed once (by either) is never condensed again.
     """
+    sizes = {index: _tokens(item.observation) for index, item in enumerate(executed) if _has_data(item)}
+    fresh = [index for index in sizes if not executed[index].record.map_reduced]
+    large = _too_large(sizes, fresh, conversation_chars)
+    always = JSON_AGENT_TRIGGER == JSON_AGENT_TRIGGER_ALWAYS
+    if not large and not (always and fresh):
+        return executed
+    data = {index: _json_of(executed[index]) for index in fresh}
+    # per_tool on size: one run per large result. Otherwise every fresh result, large and small.
+    chosen = large if JSON_AGENT_INPUT_MODE == JSON_AGENT_INPUT_MODE_PER_TOOL and not always else fresh
+    ready = sorted(index for index in chosen if data[index] is not None)  # data order, for a combined run
+    runs = [[index] for index in ready] if JSON_AGENT_INPUT_MODE == JSON_AGENT_INPUT_MODE_PER_TOOL else [ready]
+    runs = [group for group in runs if group]
+    logger.info(
+        "[JSON_AGENT] triggered by=%s input_mode=%s runs=%s large=%s large_not_json=%s",
+        "size" if large else "always", JSON_AGENT_INPUT_MODE, [_tool_names(executed, group) for group in runs],
+        _tool_names(executed, large), _tool_names(executed, [index for index in large if data[index] is None]),
+    )
+    cfg = JSON_AGENT_CONFIG
+    limiter = RateLimiter(cfg.requests_per_minute, cfg.tokens_per_minute, cfg.max_concurrent_llm_calls)
+    slots = asyncio.Semaphore(JSON_AGENT_MAX_PARALLEL_RUNS)
 
-    async def reduce_targets(
-        executed: list[ExecutedCall],
-        targets: list[tuple[int, str]],
-        candidates: list[int],
-        map_reduce: Callable[[int, str], Awaitable[MapReduceResult]],
-    ) -> dict[int, MapReduceResult]:
-        always = JSON_AGENT_TRIGGER == JSON_AGENT_TRIGGER_ALWAYS
-        if not targets and not always:
-            return {}
-        per_tool = JSON_AGENT_INPUT_MODE == JSON_AGENT_INPUT_MODE_PER_TOOL
-        # per_tool on size: the large results only. Otherwise every candidate, large (its own level) and small.
-        levels = dict(targets)
-        if not per_tool or always:
-            levels = {index: LEVEL_AGENT_TOTAL for index in candidates} | levels
-        data = {index: _json_of(executed[index]) for index in levels}
-        group = sorted((index, level) for index, level in levels.items() if data[index] is not None)  # data order
-        not_json = [executed[index].record.tool_name for index, _ in targets if data[index] is None]
-        if group or not_json:
-            logger.info(
-                "[JSON_AGENT] triggered by=%s input_mode=%s results=%s not_json_to_map_reduce=%s",
-                "size" if targets else "always", JSON_AGENT_INPUT_MODE,
-                [executed[index].record.tool_name for index, _ in group], not_json,
+    async def run(group: list[int]) -> dict[int, MapReduceResult]:
+        async with slots:
+            return await _reduce(task, llm, limiter, executed, group, data, large)
+
+    done: dict[int, MapReduceResult] = {}
+    for answered in await asyncio.gather(*(run(group) for group in runs)):
+        done.update(answered)
+    # Map-reduce only where the JSON agent could not help: a large result that is not JSON, or whose run failed.
+    left = [
+        index for index in large
+        if index not in done and (data[index] is None or JSON_AGENT_FALLBACK_TO_MAP_REDUCE)
+    ]
+    if left:
+        done.update(await _map_reduce(task, llm, executed, left))
+    result = list(executed)
+    for index, outcome in done.items():
+        result[index] = _replace_output(executed[index], outcome)
+    if done:  # what the agent's next step, its summary and the later nodes now read in place of the raw results
+        logger.info(
+            "[JSON_AGENT] passed_on tools=%s chars=%s",
+            _tool_names(result, sorted(done)), [len(result[index].observation) for index in sorted(done)],
+        )
+    return result
+
+
+def _has_data(item: ExecutedCall) -> bool:
+    return item.record is not None and item.record.output is not None and not item.record.no_data
+
+
+def _tool_names(items: list[ExecutedCall], indices: list[int]) -> list[str]:
+    return [items[index].record.tool_name for index in indices]
+
+
+def _too_large(sizes: dict[int, int], fresh: list[int], conversation_chars: int) -> list[int]:
+    """The fresh results too large to keep as they are: map-reduce's own size check, so both start at the same point.
+
+    Largest first, until the rest fit: each one and all of them together under MAP_REDUCE_TRIGGER_TOKENS, and the
+    conversation within MAP_REDUCE_AGENT_CONTEXT_SHARE of the window. Under MAP_REDUCE_MIN_TOKENS none is taken.
+    """
+    trigger = settings.MAP_REDUCE_TRIGGER_TOKENS
+    budget = int(settings.MAP_REDUCE_CONTEXT_WINDOW_TOKENS * settings.MAP_REDUCE_AGENT_CONTEXT_SHARE)
+    used = int(conversation_chars / settings.MAP_REDUCE_CHARS_PER_TOKEN) + sum(sizes.values())
+    total = sum(sizes[index] for index in fresh)
+    large: list[int] = []
+    for index in sorted(fresh, key=sizes.__getitem__, reverse=True):
+        size = sizes[index]
+        if size < settings.MAP_REDUCE_MIN_TOKENS or (size <= trigger and used <= budget and total <= trigger):
+            break
+        large.append(index)
+        used -= size
+        total -= size
+    return large
+
+
+async def _map_reduce(
+    task: AgentTask, llm: Any, executed: list[ExecutedCall], indices: list[int]
+) -> dict[int, MapReduceResult]:
+    """General map-reduce for the large results the JSON agent could not take, traced and logged as usual."""
+    summarizer = build_summarizer(llm)
+    goal, context = agent_goal(task.objective, task.rm_message), format_entities(task.entities)
+    logger.info("[JSON_AGENT] map_reduce_fallback tools=%s", _tool_names(executed, indices))
+    outcomes = await asyncio.gather(
+        *(
+            traced_reduce(
+                summarizer, executed[index].record.output.content, goal=goal, context=context,
+                level=LEVEL_AGENT, target=executed[index].record.tool_name,
             )
-        cfg = JSON_AGENT_CONFIG
-        limiter = RateLimiter(cfg.requests_per_minute, cfg.tokens_per_minute, cfg.max_concurrent_llm_calls)
-        done: dict[int, MapReduceResult] = {}
-        if per_tool:
-            slots = asyncio.Semaphore(JSON_AGENT_MAX_PARALLEL_RUNS)
-
-            async def one(item: tuple[int, str]) -> dict[int, MapReduceResult]:
-                async with slots:
-                    return await _reduce(task, llm, limiter, executed, [item], data)
-
-            for answered in await asyncio.gather(*(one(item) for item in group)):
-                done.update(answered)
-        elif group:
-            done = await _reduce(task, llm, limiter, executed, group, data)
-
-        # Fallback: a too-large result the JSON agent did not answer still has to be condensed.
-        left = [(index, level) for index, level in targets if index not in done]
-        condensed = await asyncio.gather(*(map_reduce(index, level) for index, level in left))
-        return {**done, **{index: result for (index, _), result in zip(left, condensed)}}
-
-    return reduce_targets
+            for index in indices
+        )
+    )
+    return dict(zip(indices, outcomes))
 
 
 async def _reduce(
@@ -191,25 +257,26 @@ async def _reduce(
     llm: Any,
     limiter: RateLimiter,
     executed: list[ExecutedCall],
-    group: list[tuple[int, str]],
+    group: list[int],
     data: dict[int, Any],
+    large: list[int],
 ) -> dict[int, MapReduceResult]:
-    """One JSON agent run over the results in group; {} leaves them all to map-reduce. Never raises."""
-    records = [executed[index].record for index, _ in group]
+    """One JSON agent run over the results in group; {} when it gives no answer. Never raises."""
+    records = [executed[index].record for index in group]
     target = "+".join(record.tool_name for record in records)
     seconds = _seconds_for_run()
     if seconds < JSON_AGENT_MIN_SECONDS:
         logger.warning(
-            "[JSON_AGENT] skipped target=%s seconds_left=%.0f min_seconds=%.0f; map-reduce condenses it",
+            "[JSON_AGENT] skipped target=%s seconds_left=%.0f min_seconds=%.0f (raise the portfolio_agent node timeout)",
             target, seconds, JSON_AGENT_MIN_SECONDS,
         )
         return {}
+    level = LEVEL_AGENT if set(group) & set(large) else LEVEL_AGENT_TOTAL
     try:
-        return await _traced_run(task, llm, limiter, group, records, [data[index] for index, _ in group], seconds)
+        return await _traced_run(task, llm, limiter, group, records, [data[index] for index in group], seconds, level)
     except Exception as exc:  # the step span already recorded it
         logger.warning(
-            "[JSON_AGENT] run_failed target=%s error=%s: %s; map-reduce condenses it",
-            target, type(exc).__name__, exc, exc_info=True,
+            "[JSON_AGENT] run_failed target=%s error=%s: %s", target, type(exc).__name__, exc, exc_info=True
         )
         return {}
 
@@ -218,15 +285,16 @@ async def _traced_run(
     task: AgentTask,
     llm: Any,
     limiter: RateLimiter,
-    group: list[tuple[int, str]],
+    group: list[int],
     records: list[Any],
     data: list[Any],
     seconds: float,
+    level: str,
 ) -> dict[int, MapReduceResult]:
-    """One run as the map-reduce step it replaces: same span name and attributes, plus app.map_reduce.json_agent*."""
+    """One run as the map-reduce step it replaces (same span name, plus app.map_reduce.json_agent*), with its LLM
+    calls (prompts and replies) and its tool calls (arguments and results) as spans under it."""
     names = _dataset_names(records)
     target = "+".join(record.tool_name for record in records)
-    level = LEVEL_AGENT if any(item_level == LEVEL_AGENT for _, item_level in group) else group[0][1]
     step = _STEP_NAMES.get(level, "map_reduce")
     now = utc_now()  # one time for the run, sent with the question and to every LLM call
     question = _question(task, names, records, now)
@@ -246,9 +314,10 @@ async def _traced_run(
             "app.map_reduce.json_agent.input_mode": JSON_AGENT_INPUT_MODE,
             **(content_value({"app.map_reduce.goal": question}) or {}),
         },
-        input_value="\n\n".join(record.output.content for record in records),
+        input_value=question
+        + "".join(f"\n\n### {name}\n{record.output.content}" for name, record in zip(names, records)),
         graph_node=step,
-    ) as span, track_token_usage() as usage, quiet_llm_spans():
+    ) as span, track_token_usage() as usage:
         agent = JsonAgent(
             CallableAdapter(_router_llm(llm), model="llm_router"),
             datasets=dict(zip(names, data)),
@@ -258,6 +327,7 @@ async def _traced_run(
             mode=JSON_AGENT_MODE,
             instructions=JSON_AGENT_INSTRUCTIONS,
         )
+        _trace_tools(agent)
         with llm_call(f"map_reduce.json_agent.{target}"):
             result = await agent.arun(question, now=now)
         answered = _answered(result)
@@ -282,19 +352,40 @@ async def _traced_run(
                 "app.map_reduce.json_agent.tool_call_failed_count": result.usage.tool_calls.failed,
                 "app.map_reduce.json_agent.error_count": len(result.debug.errors),
                 "app.map_reduce.json_agent.ai_calculated_figures": calculated,
+                # What the run did, step by step: phase, thought and each tool call with its status and result.
+                # Client data, so it follows the content mode like an input or output.
+                "app.map_reduce.json_agent.trace": content_value([
+                    {"step": item.iteration, "phase": item.phase, "thought": item.llm_note, "tools": item.tool_calls}
+                    for item in result.debug.steps
+                ]),
                 **usage.attributes("app.map_reduce"),
                 "app.map_reduce.llm_failure_reasons": usage.failure_reasons or None,
             },
         )
         _log_run(level, target, result, usage, answered, calculated, len(unverified), started)
         if not answered:
-            record_failure(
-                span, _why(result), where=f"the JSON agent gave no answer for {target}; map-reduce condenses it",
-                kind="fallback",
-            )
+            record_failure(span, _why(result), where=f"the JSON agent gave no answer for {target}", kind="fallback")
             return {}
         record_output(span, text)
     return _placed(group, records, text)
+
+
+def _trace_tools(agent: JsonAgent) -> None:
+    """Each tool call of the run as a TOOL span under its step: arguments in, result out (Arize AX).
+
+    Wraps this one agent's toolbox, not the module: every tool call of the agent goes through box.run.
+    """
+    run = agent.box.run
+    definitions = {item["function"]["name"]: item for item in agent.tool_definitions}
+
+    def traced(name: str, arguments: Any) -> Any:
+        with start_tool_span(name, arguments if isinstance(arguments, dict) else {}, definitions.get(name)) as span:
+            result = run(name, arguments)
+            error = None if result.ok else (result.error.message if result.error else "the tool call failed")
+            record_tool_result(span, output=result.for_llm(), error=error, error_kind="tool_error" if error else None)
+            return result
+
+    agent.box.run = traced
 
 
 def _router_llm(llm: Any) -> Callable[..., Awaitable[dict]]:
@@ -345,8 +436,8 @@ def _llm_error(exc: Exception) -> LlmError:
 
 
 def _seconds_for_run() -> float:
-    """The run's time limit: what the node's deadline leaves, less the map-reduce reserve, capped."""
-    left = remaining_seconds(reserve=MAP_REDUCE_BUDGET_RESERVE_SECONDS)
+    """The run's time limit: what the node's deadline leaves, less JSON_AGENT_RESERVE_SECONDS, capped."""
+    left = remaining_seconds(reserve=JSON_AGENT_RESERVE_SECONDS)
     return JSON_AGENT_MAX_SECONDS if left is None else min(JSON_AGENT_MAX_SECONDS, left)
 
 
@@ -470,11 +561,11 @@ def _mark_calculated(text: str, calculated: list[Any]) -> str:
     return _FIGURE_RE.sub(mark, text)
 
 
-def _placed(group: list[tuple[int, str]], records: list[Any], text: str) -> dict[int, MapReduceResult]:
+def _placed(group: list[int], records: list[Any], text: str) -> dict[int, MapReduceResult]:
     """The answer goes to the latest result; in a combined run the others point to it."""
     pointer = _COMBINED_POINTER.format(tool=records[-1].tool_name)
     placed: dict[int, MapReduceResult] = {}
-    for position, ((index, _), record) in enumerate(zip(group, records)):
+    for position, (index, record) in enumerate(zip(group, records)):
         output = text if position == len(group) - 1 else pointer
         placed[index] = MapReduceResult(output, True, _tokens(record.output.content), _tokens(output))
     return placed

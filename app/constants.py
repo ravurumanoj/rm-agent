@@ -68,14 +68,22 @@ AI_GENERATED_SUPERSCRIPT = "\u1d2c\u1d35 \u1d33\u1d49\u207f\u1d49\u02b3\u1d43\u1
 # AI_GENERATED_EMOJI = "\u2728 AI Generated"  # ✨ AI Generated: the emoji brings its own colour
 # AI_GENERATED_EMOJI_CHIP = "`\u2728 AI Generated`"  # the same inside the chip
 AI_GENERATED_COLOURED = '<span style="color:#7c3aed;font-style:italic">\u2728 AI Generated</span>'  # shows only if Unique allows inline styles
-AI_GENERATED_MARKER = AI_GENERATED_INLINE_CODE
+AI_GENERATED_MARKER = AI_GENERATED_COLOURED
 
 # A value the JSON agent's data tools worked out exactly from the retrieved data, not the model: the evidence marks it
 # AI_CALCULATED_EVIDENCE_LABEL (app/services/json_agent_reducer.py) and the final answer writes AI_CALCULATED_MARKER
 # after it (app/prompts/final_agent.py). Values the model works out itself keep AI_GENERATED_MARKER.
 # The sufficiency prompt (app/prompts/sufficiency.py) names the label as text: change it there too.
+# TO SWITCH: point AI_CALCULATED_MARKER at another style below; it is set separately from AI_GENERATED_MARKER.
 AI_CALCULATED_EVIDENCE_LABEL = "(AI calculated)"
-AI_CALCULATED_MARKER = "`AI Calculated`"
+AI_CALCULATED_INLINE_CODE = "`AI Calculated`"  # a highlighted chip; its colours come from Unique's theme
+# "AI calculated" in Unicode superscript letters, no HTML (Unicode has no superscript capital C, so it is a small one)
+AI_CALCULATED_SUPERSCRIPT = "\u1d2c\u1d35 \u1d9c\u1d43\u02e1\u1d9c\u1d58\u02e1\u1d43\u1d57\u1d49\u1d48"
+# More styles to try: uncomment one and point AI_CALCULATED_MARKER at it.
+# AI_CALCULATED_EMOJI = "\u2728 AI Calculated"  # sparkles + AI Calculated: the emoji brings its own colour
+# AI_CALCULATED_EMOJI_CHIP = "`\u2728 AI Calculated`"  # the same inside the chip
+AI_CALCULATED_COLOURED = '<span style="color:#7c3aed;font-style:italic">\u2728 AI Calculated</span>'  # shows only if Unique allows inline styles
+AI_CALCULATED_MARKER = AI_CALCULATED_COLOURED
 
 # ---------------------------------------------------------------------------
 # Citations: what a tool call tells the RM about itself
@@ -491,8 +499,8 @@ MAP_REDUCE_BUDGET_RESERVE_SECONDS = 20.0
 # provider's rate limit).
 MAP_REDUCE_DEFAULT_PARALLEL = 8
 
-# The JSON agent on the portfolio agent's tool results, when JSON_AGENT_ENABLED (app/config.py) is on. Settings of
-# the agent itself: app/services/json_agent_reducer.py.
+# The JSON agent in place of map-reduce for the portfolio agent's tool results, when JSON_AGENT_ENABLED (app/config.py)
+# is on. Settings of the agent itself: app/services/json_agent_reducer.py.
 # When it runs:
 #   "size": only when a result, or a step's results together, is too large (the map-reduce size check).
 #   "always": on every step's results, whatever their size.
@@ -506,6 +514,9 @@ JSON_AGENT_TRIGGER = JSON_AGENT_TRIGGER_SIZE
 JSON_AGENT_INPUT_MODE_ALL_AT_ONCE = "all_at_once"
 JSON_AGENT_INPUT_MODE_PER_TOOL = "per_tool"
 JSON_AGENT_INPUT_MODE = JSON_AGENT_INPUT_MODE_ALL_AT_ONCE
+# A large result the JSON agent fails on completely (an error, no answer, too little time left): True condenses it
+# with map-reduce instead, False leaves it as it is. A large result that is not JSON always goes to map-reduce.
+JSON_AGENT_FALLBACK_TO_MAP_REDUCE = True
 
 # Time limit for one LLM call. Without it, only the node or turn deadline stops a hung call, and that arrives
 # as a cancellation (a BaseException): never retried, no fallback to the next model, and the whole step fails.

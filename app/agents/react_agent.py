@@ -40,7 +40,7 @@ from app.prompts.react import (
 from app.schemas.agent_io import AgentResult, AgentTask
 from app.schemas.hitl import HitlAnswer
 from app.services.access_review import make_reviewer
-from app.services.json_agent_reducer import make_json_agent_reducer
+from app.services.json_agent_reducer import reduce_with_json_agent
 from app.services.map_reduce import agent_goal, reduce_large_observations
 from app.services.observability import agent_span_input, record_agent_result, record_tool_call
 from app.services.unique_chat import STEP_COMPLETED, current_step_logger
@@ -134,15 +134,15 @@ class ReActAgent(BaseAgent):
         """Per-run config: both hooks are per-run, one needing this task's goal and one this run's answers."""
         overrides: dict[str, Any] = {}
         if settings.MAP_REDUCE_ENABLED:
-            # JSON_AGENT_ENABLED: the portfolio agent's results go to the JSON agent; map-reduce is its fallback.
-            json_agent = self.agent_id == AGENT_PORTFOLIO and getattr(settings, "JSON_AGENT_ENABLED", False)
             overrides["reduce_observations"] = partial(
                 reduce_large_observations,
                 llm=self.llm,
                 goal=agent_goal(task.objective, task.rm_message),
                 context=format_entities(task.entities),
-                reduce_targets=make_json_agent_reducer(task, self.llm) if json_agent else None,
             )
+            # JSON_AGENT_ENABLED: the JSON agent takes the portfolio agent's large results in place of map-reduce.
+            if self.agent_id == AGENT_PORTFOLIO and getattr(settings, "JSON_AGENT_ENABLED", False):
+                overrides["reduce_observations"] = partial(reduce_with_json_agent, task=task, llm=self.llm)
         reviewer = make_reviewer(hitl) if self.agent_id == AGENT_PORTFOLIO else None
 
         async def on_tool_results(executed: list[ExecutedCall]) -> list[ExecutedCall]:
