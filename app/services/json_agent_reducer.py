@@ -4,8 +4,12 @@ reduce_with_json_agent is the portfolio agent's reduce_observations (app/compone
 JSON_AGENT_ENABLED is on, instead of map-reduce's reduce_large_observations. After each step's tool calls it gives
 the results that are too large to the JSON agent (app/tools/json_tool) whole, never cut into chunks: the agent reads
 the raw JSON with its own tools and works every figure out in Python. Its answer replaces those results, so the
-agent's next step, its summary and every later node read it. Traced and logged as the map-reduce step it replaces
-(step.map_reduce_*, [MAP_REDUCE]) with app.map_reduce.json_agent_used set, its LLM and tool calls traced in full.
+agent's next step, its summary and every later node read it.
+
+In Arize it is the one map-reduce step it replaces (step.map_reduce_*, app.map_reduce.json_agent_used): the data in
+as its input, the analysis out as its output, counts as its attributes. Its own LLM and tool calls record no spans -
+their tokens still count toward the step - so the trace stays one step rather than a run inside a run. The
+step-by-step detail goes to the app log instead ([JSON_AGENT_*], JSON_AGENT_VERBOSE).
 
 Map-reduce runs only for a large result that is not JSON, or one the JSON agent fails on completely
 (JSON_AGENT_FALLBACK_TO_MAP_REDUCE). Switches: JSON_AGENT_ENABLED (app/config.py), JSON_AGENT_TRIGGER and
@@ -41,13 +45,11 @@ from app.constants import (
 from app.observability import (
     SpanKind,
     SpanName,
-    content_value,
+    no_llm_spans,
     record_failure,
     record_output,
-    record_tool_result,
     set_attributes,
     start_span,
-    start_tool_span,
     track_token_usage,
 )
 from app.schemas.agent_io import AgentTask
@@ -77,7 +79,14 @@ from app.utils.timeouts import remaining_seconds
 
 # --- settings of the JSON agent (every field is described in JsonAgentConfig, app/tools/json_tool/json_agent_data.py)
 JSON_AGENT_CONFIG = JsonAgentConfig(
-    max_iterations=10,  # LLM turns in one run; it stops sooner once it has the answer
+    # LLM turns spent looking at the data. The run stops sooner once it has the answer; this is the backstop that
+    # keeps a run from spending every second on tool turns and leaving none to write the answer.
+    max_iterations=20,
+    # Seconds kept back, inside the run's own limit, for writing the final answer - the step that turns everything
+    # it found into the text the next steps read. The agent's default (20% of the limit, at most 60s) left a
+    # detailed answer unwritten: the run ended with "I could not finish the answer" and nothing was passed on.
+    # It is capped at half the run's limit, so a short run still spends half its time working.
+    finish_reserve_seconds=150.0,
     max_parallel_tool_calls=5,  # Python tool calls run together from one reply
     max_tool_result_tokens=6000,  # a larger tool result is paged, never cut silently
     answer_style="detailed",  # "brief" is faster; "detailed" gives the final answer more to work with
@@ -95,11 +104,13 @@ JSON_AGENT_CONFIG = JsonAgentConfig(
 )
 JSON_AGENT_MODE = "single"  # one agent per run; "auto" lets it split the work across sub-agents (more calls and time)
 JSON_AGENT_MAX_PARALLEL_RUNS = 5  # per_tool input mode: runs at the same time
-JSON_AGENT_MAX_SECONDS = 240.0  # longest run; the node's deadline, less the reserve below, usually leaves less
+# Longest one run may take. The real limit is usually the portfolio_agent node's own deadline less the reserve
+# below, so raise NODE_TIMEOUT_OVERRIDES["portfolio_agent"] to give the agent more time, not only this.
+JSON_AGENT_MAX_SECONDS = 600.0
 JSON_AGENT_MIN_SECONDS = 30.0  # with less time left than this the run is not started (see the fallback switch)
 # Kept back from the node's deadline for the portfolio agent's own next LLM call after the run: its next step or its
 # summary, which reads the JSON agent's answer. Too little here and that call times out, and the answer is never used.
-JSON_AGENT_RESERVE_SECONDS = 45.0
+JSON_AGENT_RESERVE_SECONDS = 150.0
 # True: each run's steps, tool calls, LLM calls, errors, warnings and citations go to the app log as [JSON_AGENT_*]
 # lines. The agent's own verbose printout goes to the console, never to the app log, so it is not used.
 JSON_AGENT_VERBOSE = True
@@ -312,12 +323,14 @@ async def _traced_run(
             "app.map_reduce.json_agent_used": True,
             "app.map_reduce.json_agent.trigger": JSON_AGENT_TRIGGER,
             "app.map_reduce.json_agent.input_mode": JSON_AGENT_INPUT_MODE,
-            **(content_value({"app.map_reduce.goal": question}) or {}),
         },
-        input_value=question
-        + "".join(f"\n\n### {name}\n{record.output.content}" for name, record in zip(names, records)),
+        # The step's input is the data it was given, as any map-reduce step records it; the question and the
+        # agent's own prompts are not traced.
+        input_value="\n\n".join(
+            f"### {name}\n{record.output.content}" for name, record in zip(names, records)
+        ),
         graph_node=step,
-    ) as span, track_token_usage() as usage:
+    ) as span, track_token_usage() as usage, no_llm_spans():
         agent = JsonAgent(
             CallableAdapter(_router_llm(llm), model="llm_router"),
             datasets=dict(zip(names, data)),
@@ -327,7 +340,6 @@ async def _traced_run(
             mode=JSON_AGENT_MODE,
             instructions=JSON_AGENT_INSTRUCTIONS,
         )
-        _trace_tools(agent)
         with llm_call(f"map_reduce.json_agent.{target}"):
             result = await agent.arun(question, now=now)
         answered = _answered(result)
@@ -337,55 +349,43 @@ async def _traced_run(
         set_attributes(
             span,
             {
+                # Size of the data in and of the analysis out; usage.attributes adds the LLM token counts.
                 "app.map_reduce.input_tokens": sum(_tokens(record.output.content) for record in records),
                 "app.map_reduce.output_tokens": _tokens(text) if answered else None,
-                "app.map_reduce.llm_used": result.usage.llm_calls.total > 0,
                 "app.map_reduce.parts": len(records),
-                "app.map_reduce.unverified_figures": len(unverified),
+                "app.map_reduce.llm_used": result.usage.llm_calls.total > 0,
+                # Did it answer, and if not, what stopped it.
                 "app.map_reduce.json_agent.answered": answered,
                 "app.map_reduce.json_agent.status": result.status,
                 "app.map_reduce.json_agent.stopped_reason": result.stopped_reason,
-                "app.map_reduce.json_agent.verified": result.verified,
-                "app.map_reduce.json_agent.steps": result.usage.iterations,
+                # Calls and errors.
                 "app.map_reduce.json_agent.llm_retries": _retries(result),
                 "app.map_reduce.json_agent.tool_call_count": result.usage.tool_calls.total,
                 "app.map_reduce.json_agent.tool_call_failed_count": result.usage.tool_calls.failed,
                 "app.map_reduce.json_agent.error_count": len(result.debug.errors),
+                "app.map_reduce.json_agent.last_error": _last_error(result),
+                # Citations: the figures it reports, split into worked out by a tool and returned by none.
+                "app.map_reduce.json_agent.citation_count": len(result.citations),
                 "app.map_reduce.json_agent.ai_calculated_figures": calculated,
-                # What the run did, step by step: phase, thought and each tool call with its status and result.
-                # Client data, so it follows the content mode like an input or output.
-                "app.map_reduce.json_agent.trace": content_value([
-                    {"step": item.iteration, "phase": item.phase, "thought": item.llm_note, "tools": item.tool_calls}
-                    for item in result.debug.steps
-                ]),
+                "app.map_reduce.json_agent.unverified_figures": len(unverified),
                 **usage.attributes("app.map_reduce"),
-                "app.map_reduce.llm_failure_reasons": usage.failure_reasons or None,
             },
         )
         _log_run(level, target, result, usage, answered, calculated, len(unverified), started)
         if not answered:
+            # Nothing is passed on from this run, so say what stopped it and what to change. Nearly always time:
+            # the run used its seconds on tool turns and had none left to write the answer.
+            logger.warning(
+                "[JSON_AGENT] no_answer target=%s %s | had %.0fs for the whole run and %.0fs of that reserved for "
+                "the answer, used %.0fs over %s step(s) | raise NODE_TIMEOUT_OVERRIDES['portfolio_agent'], or lower "
+                "JSON_AGENT_CONFIG.max_iterations | what it had written: %s",
+                target, _why(result), seconds, min(JSON_AGENT_CONFIG.finish_reserve_seconds or 0, seconds / 2),
+                time.monotonic() - started, result.usage.iterations, preview(result.response),
+            )
             record_failure(span, _why(result), where=f"the JSON agent gave no answer for {target}", kind="fallback")
             return {}
         record_output(span, text)
     return _placed(group, records, text)
-
-
-def _trace_tools(agent: JsonAgent) -> None:
-    """Each tool call of the run as a TOOL span under its step: arguments in, result out (Arize AX).
-
-    Wraps this one agent's toolbox, not the module: every tool call of the agent goes through box.run.
-    """
-    run = agent.box.run
-    definitions = {item["function"]["name"]: item for item in agent.tool_definitions}
-
-    def traced(name: str, arguments: Any) -> Any:
-        with start_tool_span(name, arguments if isinstance(arguments, dict) else {}, definitions.get(name)) as span:
-            result = run(name, arguments)
-            error = None if result.ok else (result.error.message if result.error else "the tool call failed")
-            record_tool_result(span, output=result.for_llm(), error=error, error_kind="tool_error" if error else None)
-            return result
-
-    agent.box.run = traced
 
 
 def _router_llm(llm: Any) -> Callable[..., Awaitable[dict]]:
@@ -490,8 +490,13 @@ def _unverified(result: JsonAgentResult) -> list[str]:
 
 
 def _why(result: JsonAgentResult) -> str:
-    last = result.debug.errors[-1].message if result.debug.errors else result.response
-    return f"status {result.status}, stopped by {result.stopped_reason}: {last[:300]}"
+    return f"status {result.status}, stopped by {result.stopped_reason}: {_last_error(result) or result.response[:300]}"
+
+
+def _last_error(result: JsonAgentResult) -> str | None:
+    """The run's last error, for the span and the log: a technical message, never client data."""
+    errors = result.debug.errors
+    return f"{errors[-1].type}: {errors[-1].message[:300]}" if errors else None
 
 
 def _retries(result: JsonAgentResult) -> int:

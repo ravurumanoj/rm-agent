@@ -183,13 +183,23 @@ def collect_rows(dataset: Dataset, path: Sequence[Any], notes: list[str] | None 
 
 
 def _parent_ids(data: Any, path: Sequence[Any], cache: dict) -> dict:
-    """The id fields of every object along ``path``; the nearest one wins a clash."""
+    """The id fields of every object along ``path``; the nearest one wins a clash.
+
+    An element is followed the way ``_step_into`` followed it, so an index of a list written as text ("0", as a
+    model writes it) is an index here too.  Anything that still cannot be followed ends the walk: the ids of the
+    records above a row are an extra, never a reason to fail the call.
+    """
     key = tuple(path)
     if key not in cache:
         ids: dict[str, Any] = {}
         node = data
         for element in path:
-            node = node[element]
+            if isinstance(node, list) and isinstance(element, str) and element.lstrip("-").isdigit():
+                element = int(element)
+            try:
+                node = node[element]
+            except (KeyError, IndexError, TypeError):
+                break
             if isinstance(node, dict):
                 ids.update((name, value) for name, value in node.items() if _is_id_field(name) and not isinstance(value, (dict, list)))
         cache[key] = ids
