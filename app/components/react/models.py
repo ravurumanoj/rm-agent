@@ -12,6 +12,7 @@ TERMINATED_FINAL_ANSWER = "final_answer"
 TERMINATED_MAX_ITERATIONS = "max_iterations"
 TERMINATED_REPEATED_CALLS = "repeated_calls"
 TERMINATED_LLM_ERROR = "llm_error"
+TERMINATED_SINGLE_STEP = "single_step"  # stop_after_step: those steps' results are the answer
 
 
 class SourceItem(BaseModel):
@@ -113,6 +114,11 @@ class ReActConfig:
     # Optional hook to shrink accumulated tool results before the next reasoning/summary call:
     # reduce_observations(executed_calls, conversation_chars) -> executed_calls (same order).
     reduce_observations: Callable[[list[Any], int], Awaitable[list[Any]]] | None = None
+    # Stop after this many steps, once their tool calls and reduce_observations are done, instead of reasoning
+    # again: the results are already the answer, so no further step and no forced summary are made, and they
+    # become the outcome's final_text. 0 leaves the usual loop, which ends in the forced summary. Used when a hook
+    # condenses the results into the answer (app/services/json_agent_reducer.py).
+    stop_after_step: int = 0
     # Optional hook to inspect a step's results and amend them before the model sees them:
     # on_tool_results(executed_calls) -> executed_calls (same order). It runs before reduce_observations, so it
     # still sees the untouched output; the host uses it to settle something with the user mid-run.

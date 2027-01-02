@@ -22,6 +22,7 @@ from app.components.react.models import (
     TERMINATED_LLM_ERROR,
     TERMINATED_MAX_ITERATIONS,
     TERMINATED_REPEATED_CALLS,
+    TERMINATED_SINGLE_STEP,
     ReActConfig,
     ReActOutcome,
     ReActStep,
@@ -107,6 +108,18 @@ class ReActRunner:
                 positions.append(len(messages))
                 messages.append(ToolMessage(content=item.observation, tool_call_id=item.call_id))
             outcome.records = [item.record for item in observations if item.record is not None]
+            if self._config.stop_after_step and iteration >= self._config.stop_after_step:
+                # The results are the answer (a hook condensed them into one), so there is nothing to reason about
+                # and nothing to summarise: they are the final text, and no further LLM call is made.
+                outcome.terminated_reason = TERMINATED_SINGLE_STEP
+                outcome.final_text = "\n\n".join(
+                    record.output.content for record in outcome.records if record.output is not None
+                )
+                log.info(
+                    "[REACT] stopped_after_step step=%s tool_calls=%s chars=%s; its results are the final answer",
+                    iteration, len(outcome.records), len(outcome.final_text),
+                )
+                return outcome
             # Every call repeated an earlier one, so another step cannot bring new data.
             if all(item.record is None for item in executed):
                 log.warning("[REACT] repeated_calls_only iteration=%s; stopping and forcing the final summary", iteration)

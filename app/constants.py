@@ -517,6 +517,17 @@ JSON_AGENT_INPUT_MODE = JSON_AGENT_INPUT_MODE_ALL_AT_ONCE
 # A large result the JSON agent fails on completely (an error, no answer, too little time left): True condenses it
 # with map-reduce instead, False leaves it as it is. A large result that is not JSON always goes to map-reduce.
 JSON_AGENT_FALLBACK_TO_MAP_REDUCE = True
+# How many steps the portfolio agent may take while the JSON agent is on; it replaces MAX_AGENT_ITERATIONS for that
+# agent. After the last step's tool calls the JSON agent condenses them and the run ends there: its analysis is the
+# agent's findings, so no further reasoning step and no forced summary are made.
+#   1: fetch once, analyse, go to the next node. The fastest, and what the agent's own prompt asks for anyway.
+#   2 or 3: the agent may look at the analysis and fetch what is still missing; each extra step costs one LLM call
+#   here and, when it brings back more data, another JSON agent run.
+#   0: no override - the usual loop, MAX_AGENT_ITERATIONS steps, ending in the forced summary.
+JSON_AGENT_MAX_STEPS = 1
+# A run that stops before writing its answer (time, an error) still has what its data tools returned. True passes
+# those figures to the next node, saying why the run stopped; False leaves the result to the map-reduce fallback.
+JSON_AGENT_SALVAGE_PARTIAL = True
 
 # Time limit for one LLM call. Without it, only the node or turn deadline stops a hung call, and that arrives
 # as a cancellation (a BaseException): never retried, no fallback to the next model, and the whole step fails.

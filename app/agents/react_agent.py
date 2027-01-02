@@ -25,6 +25,7 @@ from app.constants import (
     AGENT_STATUS_OK,
     AGENT_TERMINATED_NO_TOOLS,
     AGENT_TO_NODE,
+    JSON_AGENT_MAX_STEPS,
 )
 from app.graph.step_text import retrieved_tokens, volume_phrase
 from app.observability import Attr, record_current_retry, start_agent_span, start_tool_span
@@ -143,6 +144,9 @@ class ReActAgent(BaseAgent):
             # JSON_AGENT_ENABLED: the JSON agent takes the portfolio agent's large results in place of map-reduce.
             if self.agent_id == AGENT_PORTFOLIO and getattr(settings, "JSON_AGENT_ENABLED", False):
                 overrides["reduce_observations"] = partial(reduce_with_json_agent, task=task, llm=self.llm)
+                # Its analysis is the findings, so the agent stops after JSON_AGENT_MAX_STEPS steps (0: no override).
+                if JSON_AGENT_MAX_STEPS > 0:
+                    overrides["stop_after_step"] = JSON_AGENT_MAX_STEPS
         reviewer = make_reviewer(hitl) if self.agent_id == AGENT_PORTFOLIO else None
 
         async def on_tool_results(executed: list[ExecutedCall]) -> list[ExecutedCall]:
