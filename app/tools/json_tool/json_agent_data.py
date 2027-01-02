@@ -547,6 +547,12 @@ def to_number(value: Any) -> NumberConversion:
     currency: str | None = None
     text, negative = _accounting_negative(raw)
 
+    # A sign written before the currency, as an amount usually is: "-USD 7,421,295.56", "-$28,199,059.44".  It is
+    # taken off here so the currency reads exactly as it would without one, and put back on the number below.
+    if text[:1] in ("-", "+"):
+        negative = negative or text[0] == "-"
+        text = text[1:].lstrip()
+
     code = _CODE_BEFORE_RE.fullmatch(text)
     if code:
         currency, text = (code.group(1) or code.group(2)), code.group(3)

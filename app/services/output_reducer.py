@@ -143,7 +143,12 @@ def reduce_agent_results(results: dict[str, AgentResult], *, truncate: bool = Tr
 
         summary = _apply_markers(result.summary, token_markers).strip()
         answers[agent] = summary  # the findings as written, before the evidence block frames or cuts them
-        if summary and summary in tool_contents:  # single-call agents return the tool text as their findings
+        # Single-call agents return the tool text as their findings; an agent stopped after its first step returns
+        # every result of that step, so the findings are those same texts joined. Either way, printing them twice
+        # doubles what the later prompts carry.
+        if summary and tool_contents and (
+            summary in tool_contents or all(content in summary for content in tool_contents)
+        ):
             findings = "(same as the tool evidence below)"
         else:
             findings = _truncate(summary, limit) or "(none)"

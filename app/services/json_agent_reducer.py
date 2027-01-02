@@ -26,6 +26,11 @@ import time
 from datetime import datetime
 from typing import Any, Awaitable, Callable
 
+try:  # the app's own JSON repair, as app/components/structured_output.py uses it (a declared dependency)
+    from json_repair import repair_json
+except ImportError:  # pragma: no cover - only where the dependency is not installed
+    repair_json = None
+
 from app.agents.formatting import format_entities
 from app.components.llm_call_context import llm_call
 from app.components.map_reduce import MapReduceResult
@@ -39,6 +44,7 @@ from app.constants import (
     JSON_AGENT_INPUT_MODE,
     JSON_AGENT_INPUT_MODE_PER_TOOL,
     JSON_AGENT_MAX_STEPS,
+    JSON_AGENT_MIN_TOKENS,
     JSON_AGENT_SALVAGE_PARTIAL,
     JSON_AGENT_TRIGGER,
     JSON_AGENT_TRIGGER_ALWAYS,
@@ -118,6 +124,15 @@ JSON_AGENT_RESERVE_SECONDS_NEXT_STEP = 90.0
 # True: each run's steps, tool calls, LLM calls, errors, warnings and citations go to the app log as [JSON_AGENT_*]
 # lines. The agent's own verbose printout goes to the console, never to the app log, so it is not used.
 JSON_AGENT_VERBOSE = True
+# to_langchain can write each past tool call into the assistant text as "[tool_calls] [...]", for a provider that
+# hands the model only role and content and drops the structured calls (the Unique SDK path). Off by default: an
+# OpenAI-compatible client carries them itself, and seeing that line in its own history taught the model to write
+# its next call as plain text instead of calling the tool - which cost whole runs. Turn it on only if the model
+# stops seeing its own tool calls; the recovery below catches the leak either way.
+JSON_AGENT_INLINE_TOOL_CALLS = False
+# With less time than this left, the run is told to answer briefly: a detailed write-up would not be finished, and
+# an unwritten answer is worth nothing. Slow tools earlier in the step are what usually leaves it this short.
+JSON_AGENT_BRIEF_BELOW_SECONDS = 120.0
 # Retries of one internal LLM call, on top of the router's own retries and its fallback to the next model, with
 # exponential back-off and jitter. A run makes many calls, so without this one hiccup late in a long run loses
 # everything it had gathered. Only retryable failures (timeout, 429, 5xx, connection) are retried; a rejected
@@ -165,8 +180,12 @@ carry the same meaning.
 sentence it belongs to, spelled exactly as the dataset is named above, for example [<dataset>]. Each becomes the \
 citation the relationship manager sees, so a figure carrying the wrong dataset is a wrong citation. Cite the \
 dataset the value was read from, and for a figure worked out from several, cite each of them.
-- Cover every portfolio ID on its own and keep each figure with its portfolio ID, as-of date and currency. The \
-currency of a figure is the data's effectiveCurrency value, never a default currency field.
+- Report per portfolio ID wherever the data is held per portfolio. Where a result is one combined record for \
+several IDs - often with the IDs joined in a single id field, such as "A|B|C" - that one figure is the combined \
+figure for all of them: report it as such, say in one line that it covers those IDs together, and do not spend \
+calls hunting for per-ID rows that are not in the data.
+- Keep every figure with the ID or IDs it belongs to, its as-of date and its currency. The currency of a figure \
+is the data's effectiveCurrency value, never a default currency field.
 - Write for a relationship manager: name every field in plain business words ("unrealised profit", never \
 unrealized_pnl or unrealizedPnl). Apart from the dataset citations above, never show raw field names, paths or \
 result ids.
@@ -196,6 +215,8 @@ _SALVAGE_HEADER = (
 )
 # Why a run stopped, in words, for the line above.
 _STOPPED_IN_WORDS = {
+    # The agent reports a reply that called no tool as "final_answer" even when that reply said nothing usable.
+    "final_answer": "broke off",
     "timeout": "ran out of time",
     "max_iterations": "used all of its steps",
     "error_limit": "had too many of its data calls fail",
@@ -205,6 +226,11 @@ _STOPPED_IN_WORDS = {
 }
 
 _CALCULATED_NOTE = "AI-calculated"  # how the agent's citations mark a figure its data tools worked out
+# A tool call the model wrote as text instead of calling the tool: "[tool_calls] [{"name": ..., "arguments": ...}]".
+_LEAKED_CALLS_RE = re.compile(r"\[tool_calls\]\s*(\[.*)", re.S)
+# Text that is not an answer, however the agent labelled it: a leaked call, or the stand-in for an empty reply
+# (json_agent_core._handle_plain_text takes the second plain-text reply of a run as the answer, whatever it says).
+_NOT_AN_ANSWER = ("[tool_calls]", "The model returned an empty reply")
 # The agent's reply when no LLM call could write an answer: raw tool results, nothing for the RM (json_agent_core).
 _NO_ANSWER_PREFIX = "I could not finish the answer"
 _FIGURE_RE = re.compile(rf"({_WRITTEN_NUMBER_RE.pattern})(%?)", re.IGNORECASE)
@@ -232,6 +258,18 @@ async def reduce_with_json_agent(
     ready = sorted(index for index in chosen if data[index] is not None)  # data order, for a combined run
     runs = [[index] for index in ready] if JSON_AGENT_INPUT_MODE == JSON_AGENT_INPUT_MODE_PER_TOOL else [ready]
     runs = [group for group in runs if group]
+    # Too small to be worth a run, and small enough to pass on untouched. A result that is too large is run
+    # whatever its size says, because leaving that one alone is not an option.
+    small = [
+        group for group in runs
+        if not set(group) & set(large) and sum(sizes[index] for index in group) < JSON_AGENT_MIN_TOKENS
+    ]
+    for group in small:
+        logger.info(
+            "[JSON_AGENT] below_floor tools=%s tokens=%s min_tokens=%s; left exactly as they are",
+            _tool_names(executed, group), sum(sizes[index] for index in group), JSON_AGENT_MIN_TOKENS,
+        )
+    runs = [group for group in runs if group not in small]
     logger.info(
         "[JSON_AGENT] triggered by=%s input_mode=%s runs=%s large=%s large_not_json=%s",
         "size" if large else "always", JSON_AGENT_INPUT_MODE, [_tool_names(executed, group) for group in runs],
@@ -392,7 +430,13 @@ async def _traced_run(
         agent = JsonAgent(
             CallableAdapter(_router_llm(llm), model="llm_router"),
             datasets=dict(zip(names, data)),
-            config=JSON_AGENT_CONFIG.model_copy(update={"timeout_seconds": seconds}),
+            config=JSON_AGENT_CONFIG.model_copy(
+                update={
+                    "timeout_seconds": seconds,
+                    # Too little time for a detailed write-up: a short one that arrives beats a long one that does not.
+                    "answer_style": "brief" if seconds < JSON_AGENT_BRIEF_BELOW_SECONDS else JSON_AGENT_CONFIG.answer_style,
+                }
+            ),
             limiter=limiter,
             name=target,
             mode=JSON_AGENT_MODE,
@@ -466,7 +510,7 @@ def _router_llm(llm: Any) -> Callable[..., Awaitable[dict]]:
         if tools and bound is None:
             bound = llm.bind_tools(tools)  # once per run: its tool list never changes
         model = bound if tools else llm
-        history = to_langchain(messages)
+        history = to_langchain(messages, inline_tool_calls=JSON_AGENT_INLINE_TOOL_CALLS)
         number = next(numbers)
 
         async def once() -> Any:
@@ -501,9 +545,93 @@ def _router_llm(llm: Any) -> Callable[..., Awaitable[dict]]:
                     reply = await model.ainvoke(history)
                 except Exception as retry_exc:
                     raise _llm_error(retry_exc) from retry_exc
-        return from_langchain(reply)
+        return _repair_tool_arguments(_recover_leaked_tool_calls(from_langchain(reply), number), number)
 
     return call
+
+
+def _loads(text: str) -> Any:
+    """Read JSON a model wrote, repairing the usual damage: a missing brace, an unclosed string, a stray comma.
+
+    The same repair the rest of the app applies to structured output (app/components/structured_output.py).
+    Without it a model that truncates its JSON costs a whole step and one of the run's six tool errors, and the
+    step is spent telling it so.
+    """
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    if repair_json is None:
+        return None
+    try:
+        repaired = repair_json(text, return_objects=True)
+    except Exception:  # pragma: no cover - the repair itself should not fail the run
+        return None
+    return repaired if repaired not in ("", None) else None
+
+
+def _repair_tool_arguments(payload: dict, number: int) -> dict:
+    """Repair the arguments of a tool call the model wrote as broken JSON, rather than spend a step on the error.
+
+    The agent refuses a call whose arguments do not parse, counts it against the error budget and asks the model
+    to write them again. A truncated or mis-escaped string is almost always still readable, so it is read here.
+    """
+    for call in payload.get("tool_calls") or []:
+        raw = call.get("arguments")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            json.loads(raw)
+            continue  # already valid: left exactly as the model wrote it
+        except ValueError:
+            pass
+        fixed = _loads(raw)
+        if isinstance(fixed, dict):
+            call["arguments"] = fixed
+        logger.warning(
+            "[JSON_AGENT] broken_arguments call=%s tool=%s %s | raw=%s",
+            number, call.get("name"), "repaired" if isinstance(fixed, dict) else "could not be repaired",
+            preview(raw),
+        )
+    return payload
+
+
+def _recover_leaked_tool_calls(payload: dict, number: int) -> dict:
+    """Read back a tool call the model wrote as text, and keep that text out of the conversation either way.
+
+    Some models answer with "[tool_calls] [{"name": ..., "arguments": ...}]" in the message instead of calling the
+    tool. Left alone the step does nothing, and the text goes into the history, where it teaches the model to do
+    it again - and the agent takes the second such reply of a run as its final answer, which is how a whole run
+    came back as that line of text.
+    """
+    text = payload.get("text") or ""
+    if "[tool_calls]" not in text:
+        return payload
+    payload["text"] = _LEAKED_CALLS_RE.sub("", text).strip()
+    if payload.get("tool_calls"):  # it called the tool as well: only the stray text had to go
+        return payload
+    match = _LEAKED_CALLS_RE.search(text)
+    written = None
+    if match:
+        try:  # raw_decode reads the array and ignores whatever follows it
+            written, _ = json.JSONDecoder().raw_decode(match.group(1))
+        except ValueError:  # truncated, as these leaks often are: repair what is there
+            written = _loads(match.group(1))
+    recovered = [
+        {"id": f"leaked_{number}_{index}", "name": str(call["name"]), "arguments": call.get("arguments") or {}}
+        for index, call in enumerate(written if isinstance(written, list) else [])
+        if isinstance(call, dict) and call.get("name")
+    ]
+    if recovered:
+        payload["tool_calls"] = recovered
+    logger.warning(
+        "[JSON_AGENT] leaked_tool_calls call=%s %s | text=%s",
+        number,
+        "read back as " + ", ".join(call["name"] for call in recovered) if recovered
+        else "could not be read back, so this step did nothing",
+        preview(text),
+    )
+    return payload
 
 
 def _llm_error(exc: Exception) -> LlmError:
@@ -570,12 +698,18 @@ def _question(task: AgentTask, names: list[str], records: list[Any], now: dateti
 
 
 def _answered(result: JsonAgentResult) -> bool:
-    """A real answer: written by the model, not refused for its input nor rebuilt from raw tool results."""
-    return (
-        bool(result.answer)
-        and result.status != "invalid_input"
-        and not result.response.startswith(_NO_ANSWER_PREFIX)
-    )
+    """A real answer: written for the question, not refused, not rebuilt from raw results, not a stray reply.
+
+    The agent ends a run on the second reply that calls no tool and keeps whatever that reply said as the answer,
+    so a leaked tool call or an empty reply arrives here looking like a success. Neither is an answer: counting
+    them as one is what sent a line of JSON to the RM in place of the figures.
+    """
+    text = (result.response or "").strip()
+    if not result.answer or result.status == "invalid_input" or not text:
+        return False
+    if text.startswith(_NO_ANSWER_PREFIX):
+        return False
+    return not (result.debug.answer_format == "plain_text" and any(mark in text for mark in _NOT_AN_ANSWER))
 
 
 def _unverified(result: JsonAgentResult) -> list[str]:

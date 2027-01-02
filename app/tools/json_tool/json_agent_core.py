@@ -250,12 +250,23 @@ _SCALES = {
 }
 _SCALE_WORDS = "|".join(sorted(_SCALES, key=len, reverse=True))
 
+# The currency a figure may be written with, between its sign and its digits:
+# "-$28,199,059.44", "-USD 7,421,295.56".  Without this the sign is not part of
+# the figure, so a negative amount reads as positive and is reported as one no
+# tool returned.  to_number strips the currency again when the figure is valued.
+_CURRENCY_MARK = (
+    r"(?:[\u20b9$\u20ac\u00a3\u00a5\u20a9\u20bd\u00a2\u20aa\u20ba]"
+    r"|(?:INR|USD|EUR|GBP|JPY|CHF|AUD|CAD|SGD|AED|CNY|HKD|RS)\.?[  ])"
+)
+
 # A number as a person writes it, so "1,284,500" and "12,84,500" are one number
 # and not three.  The boundaries keep identifiers out: the "-00532" of a code
 # like CP-00532 is part of a name, not a figure anybody worked out.  A comma
 # after the number ("₹1,036,920, up from ...") is punctuation, not part of it.
 _WRITTEN_NUMBER_RE = re.compile(
-    rf"(?<![\w.,-])-?\d+(?:,\d+)*(?:\.\d+)?(?:\s?(?:{_SCALE_WORDS})\b)?(?![\w-])", re.IGNORECASE
+    rf"(?<![\w.,-])(?:-\s?)?(?:{_CURRENCY_MARK}\s?)?-?\d+(?:,\d+)*(?:\.\d+)?"
+    rf"(?:\s?(?:{_SCALE_WORDS})\b)?(?![\w-])",
+    re.IGNORECASE,
 )
 
 

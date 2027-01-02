@@ -528,6 +528,11 @@ JSON_AGENT_MAX_STEPS = 1
 # A run that stops before writing its answer (time, an error) still has what its data tools returned. True passes
 # those figures to the next node, saying why the run stopped; False leaves the result to the map-reduce fallback.
 JSON_AGENT_SALVAGE_PARTIAL = True
+# Below this many tokens, results are left exactly as they are - in "all_at_once" mode, measured over the results
+# of the run together. Data this small is already readable by the later steps, and a full agent run over it costs
+# far more than it saves (a 272-token result once took 8 LLM calls and 121k tokens). Results large enough to need
+# condensing are always run, whatever this says, because they cannot be passed on as they are.
+JSON_AGENT_MIN_TOKENS = 1000
 
 # Time limit for one LLM call. Without it, only the node or turn deadline stops a hung call, and that arrives
 # as a cancellation (a BaseException): never retried, no fallback to the next model, and the whole step fails.
